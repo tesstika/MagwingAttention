@@ -1,0 +1,5 @@
+MagwingAttention
+Copyright 2026 MagwingAttention contributors
+
+Developed independently. NVIDIA CUDA and PyTorch are external components
+and remain subject to their respective licenses. No SDK binaries are bundled.

@@ -1,0 +1,6 @@
+LIBRARY magwing_attn
+EXPORTS
+    mw_abi_version
+    mw_create_plan_v1
+    mw_run_v1
+    mw_destroy_plan_v1

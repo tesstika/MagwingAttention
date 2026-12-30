@@ -1,0 +1,87 @@
+import importlib.util
+import torch as t
+import magwing_attn as mw
+from torch._subclasses.fake_tensor import FakeTensorMode
+
+
+def inputs(d=64,n=65,dt=t.float16):
+    return tuple(t.randn(2,z,8,d,dtype=dt,device="cuda").transpose(1,2) for z in (n,77,77))
+
+
+def streams(dt,d):
+    a,b = inputs(d,65,dt),inputs(d,65,dt)
+    main = t.cuda.current_stream()
+    s,u = t.cuda.Stream(),t.cuda.Stream()
+    ready = main.record_event()
+    s.wait_event(ready)
+    u.wait_event(ready)
+    with t.cuda.stream(s):
+        fn,label = mw.select(*a)
+        assert label.startswith("sm89")
+        static = tuple(x.clone() for x in a)
+        ya = fn(*a)
+        for _ in range(3):
+            fn(*static)
+        done = s.record_event()
+    with t.cuda.stream(u):
+        yb = fn(*b)
+        other = u.record_event()
+    main.wait_event(done)
+    main.wait_event(other)
+    assert t.equal(ya,fn(*a)) and t.equal(yb,fn(*b)) and not t.equal(ya,yb)
+    assert ya.is_contiguous()
+    graph = t.cuda.CUDAGraph()
+    with t.cuda.graph(graph,stream=s):
+        result = fn(*static)
+    checks = []
+    with t.cuda.stream(s):
+        for i in range(100):
+            for dest,src in zip(static, b if i%2 == 0 else a):
+                dest.copy_(src)
+            graph.replay()
+            checks.append((result.view(t.int16) == (ya if i%2 else yb).view(t.int16)).all())
+        finished = s.record_event()
+    main.wait_event(finished)
+    assert t.stack(checks).all()
+    del graph
+    print(label, "concurrent streams and 100 replays passed", flush=True)
+
+
+def main():
+    t.manual_seed(7091)
+    args = inputs()
+    print("triton present", importlib.util.find_spec("triton") is not None)
+    print("opcheck",t.library.opcheck(mw.op,(*args,0.125,1)),flush=True)
+    assert mw.select(*args)[1] == "stock/grad"
+    with t.no_grad():
+        for dt in mw.types:
+            for d in mw.widths:
+                streams(dt,d)
+        for a,kws,why in [(inputs(40),{},"width"), (args,{"algorithm":2},"algorithm"),
+                          (args,dict(attn_mask=t.ones(65,77,device="cuda",dtype=t.bool)),"mask"),
+                          (args,dict(is_causal=True),"causal"),
+                          (tuple(z[...,::2] for z in inputs(128)),{},"stride")]:
+            fn,label = mw.select(*a,**kws)
+            assert label == "stock/"+why,label
+            kws.pop("algorithm",None)
+            assert t.equal(fn(*a),mw.stock(*a,**kws))
+            print(label)
+        with FakeTensorMode() as mode:
+            y = mw.op(*(mode.from_tensor(x) for x in args),0.125,1)
+            assert y.is_contiguous() and y.shape == args[0].shape
+        fn,_ = mw.select(*args)
+        compiled = t.compile(fn,backend="eager",fullgraph=True)
+        for n in (65,127,65):
+            a = inputs(n=n)
+            assert t.equal(fn(*a),compiled(*a))
+        a = inputs(40)
+        fb,_ = mw.select(*a)
+        assert t.equal(fb(*a),t.compile(fb,backend="eager",fullgraph=True)(*a))
+        print("Dynamo eager fullgraph, changed shapes and stock passed")
+    t.cuda.synchronize()
+    mw.close()
+    assert not mw._cache
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,14 @@
+/build*/
+*.dll
+*.pdb
+*.exp
+*.obj
+*.lib
+*.exe
+*.cubin
+*.ptx
+__pycache__/
+*.pyc
+.venv/
+*.jsonl
+*.log
