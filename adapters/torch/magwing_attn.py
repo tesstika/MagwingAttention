@@ -1,4 +1,4 @@
-"""Optional ctypes bridge. Set MW_DLL to a trusted absolute DLL path."""
+"""Stable native operator and diagnostic C bindings. Set MW_DLL to a trusted absolute DLL path."""
 import ctypes as C
 import math
 import os
@@ -6,6 +6,7 @@ import threading
 from pathlib import Path
 
 import torch
+import _magwing_attn_torch as bridge
 from torch.nn.functional import scaled_dot_product_attention as stock
 
 P = C.c_void_p
@@ -29,7 +30,10 @@ assert [getattr(Descriptor, n).offset for n, _ in Descriptor._fields_] == [
 path = Path(os.environ["MW_DLL"])
 if not path.is_absolute():
     raise ValueError("MW_DLL must be absolute")
-dll = C.CDLL(str(path.resolve(strict=True)))
+path = path.resolve(strict=True)
+bridge.bind(str(path))
+# Direct access for reference tests and preallocated benchmarks only.
+dll = C.CDLL(str(path))
 dll.mw_abi_version.argtypes = []
 dll.mw_abi_version.restype = C.c_uint32
 if dll.mw_abi_version() != 65536:
@@ -74,6 +78,7 @@ def prepare(q, k, v, scale):
 
 def close():
     """Only call after destroying graphs and joining all users."""
+    bridge.close()
     with _lock:
         for plan, device in _cache.values():
             with torch.cuda.device(device):
@@ -116,34 +121,12 @@ def storage(q, k, v):
             return "alignment"
 
 
-lib = torch.library.Library("magwing_attn", "DEF")
-lib.define("sdpa(Tensor q, Tensor k, Tensor v, float scale, int algorithm) -> Tensor")
-
-
 @torch.library.register_fake("magwing_attn::sdpa")
 def fake(q, k, v, scale, algorithm):
     reason = metadata(q, k, v, scale, algorithm)
     if reason:
         raise ValueError(reason)
     return torch.empty(q.shape, dtype=q.dtype, device=q.device)
-
-
-@torch.library.impl(lib, "sdpa", "CUDA")
-def launch(q, k, v, scale, algorithm):
-    reason = metadata(q, k, v, scale, algorithm) or storage(q, k, v)
-    if reason:
-        raise ValueError(reason)
-    with torch.cuda.device(q.device):
-        prepared = prepare(q, k, v, scale)
-        if prepared is None:
-            raise RuntimeError("unsupported plan")
-        out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
-        stream = torch.cuda.current_stream(q.device)
-        rc = dll.mw_run_v1(prepared[0], q.data_ptr(), k.data_ptr(), v.data_ptr(),
-                           out.data_ptr(), None, 0, stream.cuda_stream)
-        if rc:
-            raise RuntimeError(f"launch status {rc}")
-        return out
 
 
 op = torch.ops.magwing_attn.sdpa.default
@@ -160,14 +143,15 @@ def select(q, k, v, attn_mask=None, dropout_p=0., is_causal=False, *,
               "autocast" if torch.is_autocast_enabled("cuda") else
               "extent" if factor is None else metadata(q, k, v, factor, algorithm)
               or storage(q, k, v))
-    if not reason and prepare(q, k, v, factor) is None:
+    if not reason and not bridge.prepare(bytes(descriptor(q, k, v, factor))):
         reason = "plan"
     if reason:
         def fallback(a, b, c):
             return stock(a, b, c, attn_mask, dropout_p, is_causal,
                          scale=scale, enable_gqa=enable_gqa)
         return fallback, "stock/" + reason
-    return (lambda a, b, c: op(a, b, c, factor, algorithm)), f"sm89/dense64x32/{q.dtype}/d{q.size(3)}"
+    label = f"sm89/dense/{q.dtype}/d{q.size(3)}"
+    return (lambda a, b, c: op(a, b, c, factor, algorithm)), label
 
 
 def sdpa(q, k, v, *args, **kwargs):

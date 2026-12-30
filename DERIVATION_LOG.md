@@ -1,6 +1,6 @@
 # Derivation log
 
-## 2026-12-30 · dense, SM 8.9
+## 2026-12-30 · v0.1 · dense, SM 8.9
 
 This covers the ten specializations of `kernels/dense.cu` for widths
 64, 80, 96, 128 and 160 with binary16 and bfloat16 storage. The sources
@@ -62,3 +62,65 @@ table or build recipe was consulted or ported. Stock SDPA is invoked through
 its public API for controls and fallback only. Future changes should record
 their sources, numerical assumptions, fixture design and review status here.
 Independent review remains pending.
+
+## 2026-12-30 · v0.1.1 · SM 8.9, both dtypes and all five widths
+
+Algorithm inputs remain the two papers above. Instruction semantics follow
+NVIDIA [PTX ISA](https://docs.nvidia.com/cuda/parallel-thread-execution/),
+the sections on asynchronous copies, commit and wait groups, matrix loads,
+m16n8k16 fragments and ex2, and the [CUDA Programming Guide](https://docs.nvidia.com/cuda/cuda-programming-guide/)
+on block synchronization and shared-memory banks. The adapter uses the
+installed stable Torch headers and Python limited API. No other attention
+implementation, tuning table or build recipe was used.
+
+### Arithmetic and partition
+
+For a score x, exp(x) equals 2 raised to x log2(e). Multiply the scale once
+by log2(e) and keep the running maximum in those units. Apply ex2.approx
+to nonpositive differences for both the prior-state correction and the
+new weights. This changes rounding and representable range. The finite
+intermediate assumption includes the converted scale. The denominator
+accumulates the FP32 weights. Only the value product rounds them once to
+the input format, removing the second product for the residual. The output
+accumulator and rescaling stay FP32.
+
+Each lane keeps D/4 packed query words and D/2 FP32 numerator elements.
+Each four-lane subgroup owns two rows. A 16×16 untransposed matrix load
+delivers two K operands by pairing registers (0,2) and (1,3). Transposed
+loads from V yield pairs (0,1) and (2,3). Their output columns line up
+with the same accumulator ownership. The 16-feature granularity exactly
+covers every supported width.
+
+### Overlap and bank addressing
+
+Preload the first tile. Before computing a tile, commit the next tile into
+the other buffer. Wait for all but the newest group, then join the CTA so
+all warps can consume the current buffer. An empty commit at the end drains
+the last real copy. The second barrier protects prior readers before buffer
+reuse. A zero source size zero-fills an invalid 16-byte segment and its
+logit is independently masked. No fully absent tile is read.
+
+Index each row in aligned 16-byte segments. Let w = D/8 segments and let
+p be the largest power of two dividing w, capped at eight. XOR the segment
+index with floor(row / (8/p)) modulo p. This stays in bounds because w
+is a multiple of p. For rows 0 through 7, row times w traverses the 8/p
+possible higher bank groups, and the XOR selects a different low group on
+each wrap. Thus any fixed segment in eight consecutive matrix rows maps
+to eight distinct groups of four banks. Both physical tensor layouts are
+converted by the same strided copies. This is a mapping argument, not a
+measurement of hardware replay counters.
+
+### Tuning and validation
+
+Compared 64 and 128 query rows and 16, 32 and 64 key rows in small local
+probes with generated tensors. Kept four warps, 64 query rows, 32 keys
+except 64 keys for width 80. For D=128 the narrower key variant limits
+copy-loop unrolling to reduce live address temporaries, using four blocks
+as the launch bound. It reached 128 registers without spills on the tested
+compiler. The 32-key default had better elapsed times with three blocks.
+No global fast-math flag is used. Retain the same fixture seeds and error
+limits as v0.1. Check assembly for async copies, waits, matrix loads,
+base-two exponential and FP32-accumulating half and bfloat tensor products.
+The extension is tested with fake tensors, changing-shape compilation,
+nondefault streams and alternating graph inputs. Independent review remains
+pending.

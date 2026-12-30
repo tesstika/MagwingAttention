@@ -35,7 +35,7 @@ def streams(dt,d):
         result = fn(*static)
     checks = []
     with t.cuda.stream(s):
-        for i in range(100):
+        for i in range(1000):
             for dest,src in zip(static, b if i%2 == 0 else a):
                 dest.copy_(src)
             graph.replay()
@@ -44,7 +44,24 @@ def streams(dt,d):
     main.wait_event(finished)
     assert t.stack(checks).all()
     del graph
-    print(label, "concurrent streams and 100 replays passed", flush=True)
+    print(label, "concurrent streams and 1000 replays passed", flush=True)
+
+
+def routing(args):
+    # A pointer offset changes alignment without changing sizes or strides.
+    q,k,v = args
+    raw = t.empty(q.numel()+1,dtype=q.dtype,device=q.device)
+    offset = t.as_strided(raw,q.shape,q.stride(),storage_offset=1).copy_(q)
+    assert mw.select(offset,k,v)[1] == "stock/alignment"
+    # Cache identity includes scale, even when storage and strides are reused.
+    cold_args = inputs(80,71)
+    before = mw.op(*cold_args,0.,1)
+    different = mw.op(*cold_args,0.5,1)
+    assert not t.equal(before,different)
+    assert t.equal(before,mw.op(*cold_args,0.,1))
+    # No C diagnostic plans should be needed by the functional operator.
+    assert not mw._cache
+    print("scale cache, offset fallback and native dispatch passed")
 
 
 def main():
@@ -54,6 +71,7 @@ def main():
     print("opcheck",t.library.opcheck(mw.op,(*args,0.125,1)),flush=True)
     assert mw.select(*args)[1] == "stock/grad"
     with t.no_grad():
+        routing(args)
         for dt in mw.types:
             for d in mw.widths:
                 streams(dt,d)

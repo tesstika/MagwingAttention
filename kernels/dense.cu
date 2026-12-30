@@ -37,14 +37,74 @@ __device__ __forceinline__ float reduce4(float a, bool maximum) {
     return a;
 }
 
+// Eight 16-byte segments span the 32 shared banks. For any fixed logical
+// segment, the low three address bits (in segments) permute the eight rows.
+template<int D>
+__device__ __forceinline__ int place(int row, int col) {
+    constexpr int width = D/8;
+    constexpr int period = width & -width;
+    constexpr int lanes = period < 8 ? period : 8;
+    return row*width + (col ^ ((row/(8/lanes)) & (lanes-1)));
+}
+
+template<int D, int N>
+__device__ __forceinline__ void stage(uint4 *dst, const U *k, const U *v,
+                                     int ks, int vs, int64_t remaining) {
+    constexpr int count = N*(D/8);
+#ifdef MW_SMALL_D128
+    constexpr int copies = D == 128 ? 1 : (count+127)/128;
+    #pragma unroll copies
+#else
+    #pragma unroll
+#endif
+    for (int i = threadIdx.x; i < count; i += 128) {
+        int y = i/(D/8), col = i%(D/8);
+        U ptr = U(__cvta_generic_to_shared(dst+place<D>(y,col)));
+        int bytes = y < remaining ? 16 : 0;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                     :: "r"(ptr), "l"(k+y*ks+4*col), "r"(bytes) : "memory");
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                     :: "r"(ptr+count*16), "l"(v+y*vs+4*col), "r"(bytes) : "memory");
+    }
+}
+
+template<int D, bool transpose>
+__device__ __forceinline__ Left matrix(uint4 *tile, int row, int col) {
+    int lane = threadIdx.x % 32;
+    U addr = U(__cvta_generic_to_shared(tile+place<D>(lane%16,lane/16)));
+    if constexpr (D % 64 == 0)
+        addr = (addr + row*(D*2) + (col/8)*128) ^ ((col%8)*16);
+    else
+        addr = U(__cvta_generic_to_shared(tile+place<D>(row+lane%16,col+lane/16)));
+    Left b;
+#define LOAD4(mod) asm volatile("ldmatrix.sync.aligned.m8n8.x4" mod ".shared.b16 {%0,%1,%2,%3}, [%4];" \
+        : "=r"(b.x[0]),"=r"(b.x[1]),"=r"(b.x[2]),"=r"(b.x[3]) : "r"(addr) : "memory")
+    if constexpr (transpose) { LOAD4(".trans"); } else { LOAD4(""); }
+#undef LOAD4
+    return b;
+}
+
+__device__ __forceinline__ float power2(float x) {
+    float y;
+    asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
 // One warp updates 16 rows. Four adjacent lanes share two softmax states.
-template<int D, class T>
-__global__ void dense(Geometry g, const U *q, const U *k, const U *v, U *o) {
-    constexpr int N = 32, words = D/2, pitch = words+4;
-    __shared__ __align__(16) U keys[N][pitch], values[N][pitch];
+#ifdef MW_SMALL_D128
+template<int D, class T, int N = D == 128 ? 16 : (D == 80 ? 64 : 32)>
+__global__ void __launch_bounds__(128, (D == 160 || D == 80) ? 2 : (D == 64 || D == 128 ? 4 : 3))
+#else
+template<int D, class T, int N = D == 80 ? 64 : 32>
+__global__ void __launch_bounds__(128, (D == 160 || D == 80) ? 2 : (D == 64 ? 4 : 3))
+#endif
+dense(Geometry g, const U *q, const U *k, const U *v, U *o) {
+    constexpr int count = N*(D/8);
+    __shared__ __align__(128) uint4 stages[2][2*count];
     const int lane = threadIdx.x % 32, r = lane/4, t = lane%4;
     const int64_t row = 64LL*blockIdx.x + 16*(threadIdx.x/32) + r;
-    int64_t origin[4], step[4];
+    int64_t origin[4];
+    int step[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         origin[i] = (blockIdx.z*g.step[i][0]+blockIdx.y*g.step[i][1])/2;
@@ -61,28 +121,30 @@ __global__ void dense(Geometry g, const U *q, const U *k, const U *v, U *o) {
     }
     Quad numerator[D/8] = {};
     float peak[2] = {-CUDART_INF_F,-CUDART_INF_F}, mass[2] = {};
-    for (int64_t start = 0; start < g.nk; start += N) {
-        // Every transfer covers eight features. Padding shifts shared banks per row.
-        #pragma unroll
-        for (int x = threadIdx.x; x < N*(D/8); x += 128) {
-            int y = x/(D/8), col = (x%(D/8))*4;
-            int64_t j = start+y;
-            uint4 a{}, b{};
-            if (j < g.nk) {
-                a = *reinterpret_cast<const uint4 *>(k+origin[1]+j*step[1]+col);
-                b = *reinterpret_cast<const uint4 *>(v+origin[2]+j*step[2]+col);
-            }
-            *reinterpret_cast<uint4 *>(&keys[y][col]) = a;
-            *reinterpret_cast<uint4 *>(&values[y][col]) = b;
+    k += origin[1];
+    v += origin[2];
+    float scale2 = g.scale * 1.4426950408889634f;
+    stage<D,N>(stages[0], k, v, step[1], step[2], g.nk);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    int current = 0;
+    for (int64_t start = 0; start < g.nk; start += N, current ^= 1) {
+        if (start+N < g.nk) {
+            k += N*step[1];
+            v += N*step[2];
+            stage<D,N>(stages[current^1], k, v, step[1], step[2], g.nk-start-N);
         }
+        // An empty final group lets the last iteration use the same wait.
+        asm volatile("cp.async.commit_group; cp.async.wait_group 1;" ::: "memory");
         __syncthreads();
+        int valid = int(min(g.nk-start,int64_t(N)));
         Quad scores[N/8] = {};
         #pragma unroll
         for (int i = 0; i < D/16; ++i) {
             #pragma unroll
-            for (int j = 0; j < N/8; ++j) {
-                const U *p = &keys[8*j+r][8*i+t];
-                product<T>(scores[j],query[i],p[0],p[4]);
+            for (int j = 0; j < N/16; ++j) {
+                Left b = matrix<D,false>(stages[current],16*j,2*i);
+                product<T>(scores[2*j],query[i],b.x[0],b.x[2]);
+                product<T>(scores[2*j+1],query[i],b.x[1],b.x[3]);
             }
         }
         #pragma unroll
@@ -93,15 +155,15 @@ __global__ void dense(Geometry g, const U *q, const U *k, const U *v, U *o) {
                 #pragma unroll
                 for (int b = 0; b < 2; ++b) {
                     float &x = scores[j].x[2*a+b];
-                    x = start+8*j+2*t+b < g.nk ? x*g.scale : -CUDART_INF_F;
+                    x = 8*j+2*t+b < valid ? x*scale2 : -CUDART_INF_F;
 #ifdef MW_DIAGNOSTICS
-                    if (start+8*j+2*t+b < g.nk && !isfinite(x)) asm volatile("trap;");
+                    if (8*j+2*t+b < valid && !isfinite(x)) asm volatile("trap;");
 #endif
                     top = fmaxf(top,x);
                 }
             }
             top = reduce4(top,true);
-            float gain = expf(peak[a]-top);
+            float gain = power2(peak[a]-top);
             peak[a] = top;
             float total = 0;
             #pragma unroll
@@ -109,7 +171,7 @@ __global__ void dense(Geometry g, const U *q, const U *k, const U *v, U *o) {
                 #pragma unroll
                 for (int b = 0; b < 2; ++b) {
                     float &x = scores[j].x[2*a+b];
-                    x = expf(x-top);
+                    x = power2(x-top);
                     total += x;
                 }
             }
@@ -125,22 +187,17 @@ __global__ void dense(Geometry g, const U *q, const U *k, const U *v, U *o) {
         }
         #pragma unroll
         for (int j = 0; j < N/16; ++j) {
-            Left high, low;
+            Left weights;
             #pragma unroll
             for (int a = 0; a < 4; ++a) {
                 const float *p = &scores[2*j+a/2].x[2*(a%2)];
-                T x(p[0]), y(p[1]);
-                high.x[a] = pair(x,y);
-                low.x[a] = pair(T(p[0]-float(x)),T(p[1]-float(y)));
+                weights.x[a] = pair(T(p[0]),T(p[1]));
             }
             #pragma unroll
-            for (int i = 0; i < D/8; ++i) {
-                U b0,b1;
-                U address = U(__cvta_generic_to_shared(&values[16*j+lane%16][4*i]));
-                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
-                    : "=r"(b0), "=r"(b1) : "r"(address) : "memory");
-                product<T>(numerator[i],high,b0,b1);
-                product<T>(numerator[i],low,b0,b1);
+            for (int i = 0; i < D/16; ++i) {
+                Left b = matrix<D,true>(stages[current]+count,16*j,2*i);
+                product<T>(numerator[2*i],weights,b.x[0],b.x[1]);
+                product<T>(numerator[2*i+1],weights,b.x[2],b.x[3]);
             }
         }
 #ifdef MW_DIAGNOSTICS

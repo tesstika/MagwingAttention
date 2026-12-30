@@ -1,4 +1,4 @@
-# MagwingAttention 0.1
+# MagwingAttention 0.1.1
 
 An experimental dense attention DLL for Windows x64 and NVIDIA SM 8.9.
 It computes non-causal forward inference with FP16 or BF16 input and output,
@@ -19,6 +19,7 @@ ctest --test-dir build --output-on-failure
 .\tests\pe.ps1 -Dll build\magwing_attn.dll
 cuobjdump -res-usage build\magwing_attn.dll
 cuobjdump -sass build\magwing_attn.dll
+python -B tests\resources.py build\magwing_attn.dll
 ```
 
 Set `-DBUILD_TESTING=OFF` for the core alone. The target uses a static MSVC
@@ -66,23 +67,40 @@ Do not retry an errored launch in place. See [the C test](tests/native.c).
 | 5 | initialization failed |
 | 6 | launch failed |
 
-The kernel uses 64 queries by 32 keys per block. It never writes a score
-matrix to global memory. Weights for the value product use two rounded
-fragments per probability. See [derivation and assumptions](DERIVATION_LOG.md).
+Four warps update 64 query rows. The block stages 32 keys at a time
+(64 for D=80) in two alternating shared buffers. It never writes a score
+matrix to global memory. The base-two online recurrence uses one rounded
+probability fragment for the value product, with FP32 accumulation.
+See [derivation and assumptions](DERIVATION_LOG.md). For D=128,
+`-DMW_SMALL_D128=ON` selects a 16-key variant with a smaller register
+budget. The default 32-key variant was faster in local tuning probes.
 Use finite inputs in a range where dot products, scaled logits and
 accumulators remain finite. No training, dropout, bias, causal mask, GQA,
 packed ragged input or FP8 is implemented in the DLL.
 
 ## Optional PyTorch bridge
 
-The Python module uses ctypes with the public C ABI. There is no wheel,
-CPython extension or binary dependency on LibTorch. Tested on GIL CPython
-3.15.3 and PyTorch 2.16.0+cu135 only. Point MW_DLL at a trusted, verified
-absolute file. Use a single CUDA primary context per device.
+The C++20 extension uses the CPython 3.10 limited API and the stable
+Torch C interface targeted at 2.16. It registers a boxed CUDA operator,
+loads the core from a trusted absolute path using restricted DLL search,
+and caches plans by the full descriptor including device, scale and strides.
+The kernel call runs in C++ on the active Torch stream. Python handles
+initialization, capability selection and fake tracing. ctypes remains
+available for direct C tests and preallocated benchmarks.
+
+Build with the intended Python interpreter and installed Torch headers.
+The bridge links python3.dll, torch_cpu.dll and system/CRT dependencies.
+This is a local extension build, with no packaged wheel. Only GIL CPython
+3.15.3 and PyTorch 2.16.0+cu135 have been exercised. Point MW_DLL at a
+trusted, verified absolute file. Use a single CUDA primary context per device.
 
 ```powershell
+$python = (Get-Command python).Source
+cmake -S . -B build -DMW_TORCH=ON "-DPython3_EXECUTABLE=$python"
+cmake --build build -v
+.\tests\pe.ps1 -Dll build\magwing_attn.dll -Adapter build\_magwing_attn_torch.pyd
 $env:MW_DLL = (Resolve-Path build\magwing_attn.dll).Path
-$env:PYTHONPATH = (Resolve-Path adapters\torch).Path
+$env:PYTHONPATH = (Resolve-Path adapters\torch).Path + ";" + (Resolve-Path build).Path
 python -B tests\adapter.py
 python -B tests\compile.py
 python -B tests\grid.py grid.jsonl
@@ -101,8 +119,8 @@ torch.cuda.synchronize()
 mw.close()
 ```
 
-For compiled calls select once outside tracing using `fn, route =
-mw.select(q,k,v)` and pass fn to `torch.compile`. Reselect when the
+For compiled calls select once outside tracing using
+`fn, route = mw.select(q,k,v)` and pass `fn` to `torch.compile`. Reselect when the
 policy, device, width, scale, layout or optional arguments change.
 Unsupported front-end requests forward the original arguments to stock
 SDPA with a reason label. The low-level registered operator
@@ -111,6 +129,8 @@ is inference-only and returns fresh contiguous BHLD. Prewarm the same
 descriptor on a side stream before graph capture. Join producers explicitly
 and retain input/output storage. The registry holds prepared plans until
 `mw.close()`. Call this only after all graphs and concurrent callers finish.
+The process retains the core module until exit. Start a fresh process to
+switch DLLs. A cold plan lookup during capture fails before enqueue.
 
 ## Reproduction
 
@@ -120,8 +140,11 @@ this build in a disposable process with MW_DLL pointing to the instrumented
 DLL and `python -B tests/grid.py diagnostic.jsonl --diagnostics`. This repeat
 checks traps and replay equality separately from the numerical reference.
 
-The grid runs three seeds, full width, dtype, layout, length and stress
+The adapter check includes 1,000 alternating CUDA Graph replays for each
+width and dtype. The grid runs three seeds, full width, dtype, layout, length and stress
 coverage at one batch and one head, then batched and multihead samples.
+It also requires exact agreement of the C++ operator with the guarded C
+output, including BLHD input and contiguous BHLD functional output.
 Its JSONL head, row and flash arrays contain max absolute error, relative
 L2, minimum cosine and the three corresponding flattened indices. Matching
 zero vectors use a sentinel cosine of one. Per-head limits are
@@ -140,12 +163,15 @@ python -B benchmarks\summarize.py pairs.jsonl
 Use PowerShell 7 or UTF-8 redirection. The paired harness uses forced Flash
 and the preselected functional op. It rotates two buffers, warms both paths
 300 times, primes 10 calls and measures 200 per arm in 16 balanced pairs.
-Clock, resident memory and throttle checks can reject attempts. Check
-accepted counts before interpreting results. To collect missing pairs,
+After a thermal cooldown, both arms rewarm together for at least 2.75 s
+by default. Set `MW_REWARM_SECONDS` to reproduce a different recorded
+interval. Set `MW_ATTEMPTS=1` to defer retries to a later sweep (default
+8 attempts per slot). Clock, resident memory and throttle checks can reject
+attempts. Check accepted counts before interpreting results. To collect missing pairs,
 set `MW_RESUME` to a semicolon-separated list of prior complete JSONL
 files for the same configuration. Write the new output to a different
-file and pass all files to the summarizer in chronological order. Automatic dispatch and the
-preallocated ctypes call are single-block diagnostics. The native executable
+file and pass all files to the summarizer in chronological order.
+Automatic dispatch and the preallocated ctypes call are single-block diagnostics. The native executable
 reports host enqueue time on zero-filled inputs. Keep telemetry and machine
 metadata private. These synthetic tests do not establish end-to-end speed.
 

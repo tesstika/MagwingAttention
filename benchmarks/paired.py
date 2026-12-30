@@ -120,15 +120,18 @@ def bench(shape, complete):
     emit(dict(shape=shape,label=label,plan_us=plan_us,auto=arm(calls["A"]),core=arm(native)))
     order = ["AB","BA"]*8
     random.Random(2026+sum(shape)).shuffle(order)
+    # Retry misses in subsequent processes when executing a single sweep.
+    attempts = int(os.getenv("MW_ATTEMPTS","8"))
+    rewarm = float(os.getenv("MW_REWARM_SECONDS","2.75"))
     with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
         for index,names in enumerate(order):
             if index in complete:
                 continue
-            for attempt in range(8):
+            for attempt in range(attempts):
                 if attempt or sample()["temp"] >= 72:
                     time.sleep(2)
                     # Restore steady clocks after a cooldown before collecting samples.
-                    until = now()+2.75
+                    until = now()+rewarm
                     while now() < until:
                         for i in range(16):
                             for name in "AB":
@@ -163,7 +166,8 @@ def main():
               reduced=knobs.allow_fp16_reduced_precision_reduction,
               deterministic=t.are_deterministic_algorithms_enabled(),inference=t.is_inference_mode_enabled(),
               stream=stream.cuda_stream,seed=2026,layout="BLHD",dtype="float16",scratch=0,
-              warm=300,prime=10,timed=200,packages={d.name:d.version for d in importlib.metadata.distributions()}))
+              warm=300,prime=10,timed=200,rewarm_seconds=float(os.getenv("MW_REWARM_SECONDS","2.75")),
+              attempts=int(os.getenv("MW_ATTEMPTS","8")),packages={d.name:d.version for d in importlib.metadata.distributions()}))
     completed = {shape:set() for shape in shapes}
     for path in filter(None, os.getenv("MW_RESUME","").split(os.pathsep)):
         with open(path, encoding="utf-8-sig") as file:

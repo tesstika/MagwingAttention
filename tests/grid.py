@@ -99,6 +99,9 @@ def fixture(b,h,n,m,d,dt,layout,mode,seed):
         assert mw.dll.mw_destroy_plan_v1(p) == 0
         return dict(shape=[b,h,n,m,d],dtype=str(dt),layout=layout,mode=mode,seed=seed,
                     passed=True,diagnostics=True)
+    # Same logical rows even when the guarded core output is BLHD.
+    functional = mw.op(q,k,v,scale,1)
+    assert functional.is_contiguous()
     with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
         flash = mw.stock(q,k,v,scale=scale)
     ref = reference(q,k,v,scale,t.float32).double()
@@ -108,7 +111,8 @@ def fixture(b,h,n,m,d,dt,layout,mode,seed):
     checks = [(x.view(t.int16) == snap.view(t.int16)).all()
               for x,snap in zip(backing,snapshots)]
     checks += [(backing[3][:16] == -13).all(), (backing[3][-16:] == -13).all(),
-               (first.view(t.int16) == o.view(t.int16)).all(), t.isfinite(heads).all(),
+               (first.view(t.int16) == o.view(t.int16)).all(),
+               (functional.view(t.int16) == o.view(t.int16)).all(), t.isfinite(heads).all(),
                t.isfinite(rows).all(), t.isfinite(control).all()]
     limits = (.005,.002,.99999) if dt == t.float16 else (.04,.01,.9999)
     bad = ((heads[:,0] > limits[0]) | (heads[:,1] > limits[1]) |

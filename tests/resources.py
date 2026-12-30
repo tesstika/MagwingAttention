@@ -1,0 +1,56 @@
+"""Check release-code invariants in cuobjdump output and the bank map."""
+import argparse
+import re
+import subprocess
+
+
+def mapping(d):
+    width = d//8
+    groups = min(8,width & -width)
+
+    def segment(y,x):
+        return y*width+(x ^ ((y//(8//groups)) & (groups-1)))
+
+    for y in range(64):
+        assert {segment(y,x) for x in range(width)} == set(range(y*width,(y+1)*width))
+    for y in range(0,64,8):
+        for x in range(width):
+            assert len({segment(y+i,x)%8 for i in range(8)}) == 8
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("dll")
+    args = parser.parse_args()
+    def dump(option):
+        return subprocess.check_output(["cuobjdump",option,args.dll],text=True)
+    sass = dump("-sass")
+    info = dump("-res-usage")
+    assert "arch = sm_89" in sass
+    seen = set()
+    for block in sass.split("Function : ")[1:]:
+        symbol = block.splitlines()[0].strip()
+        match = re.search(r"denseILi(\d+)E.*?Li(\d+)E",symbol)
+        if not match:
+            continue
+        d,n = map(int,match.groups())
+        dtype = "BF16" if "bfloat16" in symbol else "FP16"
+        mapping(d)
+        # One m16n8k16 per output octet per 16 reduction elements, for QK and PV.
+        hmma = block.count("HMMA.16816.F32")
+        assert hmma == 4*(d//16)*(n//16), symbol
+        assert ("HMMA.16816.F32.BF16" in block) == (dtype == "BF16")
+        for inst in ("LDSM.16.M88.4","LDSM.16.MT88.4","LDGSTS.E.BYPASS.128",
+                     "LDGDEPBAR","DEPBAR.LE","MUFU.EX2"):
+            assert inst in block, (symbol,inst)
+        line = info.split("Function "+symbol+":",1)[1].strip().splitlines()[0]
+        resources = dict(re.findall(r"(\w+):(\d+)",line))
+        assert resources["STACK"] == resources["LOCAL"] == "0", line
+        assert int(resources["SHARED"]) == 8*d*n, line
+        print(d,dtype,n,hmma,line)
+        seen.add((d,dtype))
+    assert seen == {(d,t) for d in (64,80,96,128,160) for t in ("FP16","BF16")}
+
+
+if __name__ == "__main__":
+    main()
