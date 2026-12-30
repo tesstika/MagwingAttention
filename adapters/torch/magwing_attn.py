@@ -151,10 +151,56 @@ def select(q, k, v, attn_mask=None, dropout_p=0., is_causal=False, *,
                          scale=scale, enable_gqa=enable_gqa)
         return fallback, "stock/" + reason
     kind = "dense" if algorithm == 1 else "e4m3"
-    label = f"sm89/{kind}/{q.dtype}/d{q.size(3)}"
+    sm = "".join(map(str, torch.cuda.get_device_capability(q.device)))
+    label = f"sm{sm}/{kind}/{q.dtype}/d{q.size(3)}"
     return (lambda a, b, c: op(a, b, c, factor, algorithm)), label
 
 
 def sdpa(q, k, v, *args, **kwargs):
     fn, label = select(q, k, v, *args, **kwargs)
     return fn(q, k, v), label
+
+
+
+@torch.library.register_fake("magwing_attn::prepare_kv")
+def fake_pack(k, v, algorithm):
+    b, h, m, d = k.shape
+    def aligned(n):
+        return (n+255)//256*256
+    size = aligned(b*h*m*d*2)
+    if algorithm == 1:
+        size *= 2
+    else:
+        size += (aligned(b*h*d*4) + aligned(b*h*m*((d+31)//32*32))
+                 + aligned(b*h*((m+15)//16)*4))
+    return k.new_empty((size,), dtype=torch.uint8)
+
+
+@torch.library.register_fake("magwing_attn::sdpa_prepacked")
+def fake_packed(q, data, length, scale, algorithm):
+    return q.new_empty(q.shape)
+
+
+@torch.library.register_fake("magwing_attn::rotary")
+def fake_rotary(q, k, v, cos_q, sin_q, cos_k, sin_k, gamma_q, gamma_k,
+                eps, pairing, scale, algorithm):
+    return q.new_empty(q.shape)
+
+
+prepare_kv = torch.ops.magwing_attn.prepare_kv.default
+sdpa_prepacked = torch.ops.magwing_attn.sdpa_prepacked.default
+rotary = torch.ops.magwing_attn.rotary.default
+
+
+class StaticKV:
+    """Hold the format with its bytes. Order producer/consumer streams externally."""
+
+    def __init__(self, k, v, algorithm=1):
+        self.data = prepare_kv(k, v, algorithm)
+        self.shape, self.dtype, self.algorithm = k.shape, k.dtype, algorithm
+
+    def __call__(self, q, scale=None):
+        b, h, m, d = self.shape
+        if q.dtype != self.dtype or q.shape[:2] != (b, h) or q.size(-1) != d:
+            raise ValueError("incompatible query")
+        return sdpa_prepacked(q, self.data, m, d**-0.5 if scale is None else scale, self.algorithm)

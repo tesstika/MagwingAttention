@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "rotary.cuh"
 #include <cuda_fp16.h>
 #include <type_traits>
 #include <math_constants.h>
@@ -25,10 +26,12 @@ __device__ __forceinline__ void product(Quad &c, const Left &a, U b0, U b1) {
     : "+f"(c.x[0]), "+f"(c.x[1]), "+f"(c.x[2]), "+f"(c.x[3]) \
     : "r"(a.x[0]), "r"(a.x[1]), "r"(a.x[2]), "r"(a.x[3]), "r"(b0), "r"(b1))
     if constexpr (std::is_same_v<T,E4>) {
+#if __CUDA_ARCH__ >= 890
         asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
             : "+f"(c.x[0]), "+f"(c.x[1]), "+f"(c.x[2]), "+f"(c.x[3])
             : "r"(a.x[0]), "r"(a.x[1]), "r"(a.x[2]), "r"(a.x[3]), "r"(b0), "r"(b1));
+#endif
     } else if constexpr (sizeof(T) == 2 && std::is_same_v<T, __half>) { MM("f16"); }
     else { MM("bf16"); }
 #undef MM
@@ -116,15 +119,21 @@ __device__ __forceinline__ float power2(float x) {
     return y;
 }
 
+// SM120 needs a larger register budget for D128 dense.
+#if __CUDA_ARCH__ >= 1200
+constexpr bool wide_budget=true;
+#else
+constexpr bool wide_budget=false;
+#endif
 // One warp updates 16 rows. Four adjacent lanes share two softmax states.
 #ifdef MW_SMALL_D128
-template<int D, class T, bool FP8=false, int N = D == 128 && !FP8 ? 16 : (D == 80 ? 64 : 32)>
-__global__ void __launch_bounds__(128, (D == 160 || D == 80) ? 2 : (D == 64 || (D == 128 && !FP8) ? 4 : 3))
+template<int D, class T, bool FP8=false, bool Rotary=false, int N = D == 128 && !FP8 ? 16 : (D == 80 ? 64 : 32)>
+__global__ void __launch_bounds__(128, (Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 || (D == 128 && !FP8) ? 4 : 3))
 #else
-template<int D, class T, bool FP8=false, int N = D == 80 ? 64 : 32>
-__global__ void __launch_bounds__(128, (D == 160 || D == 80) ? 2 : (D == 64 ? 4 : 3))
+template<int D, class T, bool FP8=false, bool Rotary=false, int N = D == 80 ? 64 : 32>
+__global__ void __launch_bounds__(128, (Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 ? 4 : 3))
 #endif
-dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, const float *ks) {
+dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, const float *ks, mw_rotary_v1 rot) {
     constexpr int W=FP8 ? ((D+31)/32)*16 : D;
     constexpr int count=N*(W/8);
     __shared__ __align__(128) uint4 stages[2][count+N*(D/8)];
@@ -137,11 +146,23 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
         origin[i] = (blockIdx.z*g.step[i][0]+blockIdx.y*g.step[i][1])/2;
         step[i] = g.step[i][2]/2;
     }
-    int64_t head=int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
+    [[maybe_unused]] int64_t head=int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
     if constexpr (FP8) {
         origin[0]=head*g.nq*(W/2);
         origin[1]=head*g.nk*(W/2);
         step[0]=step[1]=W/2;
+    }
+    if constexpr (Rotary) {
+        T *buffer=reinterpret_cast<T *>(stages);
+        for(int i=threadIdx.x/32;i<64;i+=4) {
+            int64_t y=64LL*blockIdx.x+i;
+            if(y<g.nq) {
+                const T *src=reinterpret_cast<const T *>(q+origin[0]+y*step[0]);
+                transform<D,false>(rot,y,[&](int c){return float(src[c]);},
+                    [&](int c,float x){buffer[8*place<D>(i,c/8)+c%8]=T(x);});
+            }
+        }
+        __syncthreads();
     }
     Left query[W/16];
     #pragma unroll
@@ -149,17 +170,25 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
         #pragma unroll
         for (int a = 0; a < 4; ++a) {
             int64_t y = row + 8*(a%2);
-            query[i].x[a] = y < g.nq ? q[origin[0]+y*step[0]+8*i+4*(a/2)+t] : 0;
+            if constexpr (Rotary) {
+                U *buffer=reinterpret_cast<U *>(stages);
+                int ix=place<D>(int(y%64),2*i+a/2);
+                query[i].x[a]=y<g.nq ? buffer[4*ix+t] : 0;
+            } else query[i].x[a] = y < g.nq ? q[origin[0]+y*step[0]+8*i+4*(a/2)+t] : 0;
         }
     }
+    if constexpr (Rotary) __syncthreads();
     Quad numerator[D/8] = {};
     float peak[2] = {-CUDART_INF_F,-CUDART_INF_F}, mass[2] = {};
     k += origin[1];
     v += origin[2];
     float scale2 = g.scale * 1.4426950408889634f;
+    float row_scale[2]={scale2,scale2};
     if constexpr (FP8) {
-        scale2 *= qs[head*gridDim.x+blockIdx.x];
-        ks += head*((g.nk+N-1)/N);
+        #pragma unroll
+        for(int a=0;a<2;++a)
+            if(row+8*a<g.nq) row_scale[a]*=qs[head*g.nq+row+8*a];
+        ks += head*((g.nk+15)/16);
     }
     fetch<D,N,W>(stages[0], k, v, step[1], step[2], g.nk);
     asm volatile("cp.async.commit_group;" ::: "memory");
@@ -173,9 +202,21 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
         // An empty final group lets the last iteration use the same wait.
         asm volatile("cp.async.commit_group; cp.async.wait_group 1;" ::: "memory");
         __syncthreads();
-        float score_scale=scale2;
-        if constexpr (FP8) score_scale *= *ks++;
         int valid = int(min(g.nk-start,int64_t(N)));
+        if constexpr (Rotary) {
+            T *buffer=reinterpret_cast<T *>(stages[current]);
+            for(int i=threadIdx.x/32;i<valid;i+=4) {
+                transform<D,true>(rot,start+i,
+                    [&](int c){return float(buffer[8*place<D>(i,c/8)+c%8]);},
+                    [&](int c,float x){buffer[8*place<D>(i,c/8)+c%8]=T(x);});
+            }
+            __syncthreads();
+        }
+        [[maybe_unused]] float key_scale[N/16];
+        if constexpr(FP8) {
+            #pragma unroll
+            for(int j=0;j<N/16;++j) key_scale[j]=j*16<valid ? ks[start/16+j] : 0;
+        }
         Quad scores[N/8] = {};
         #pragma unroll
         for (int i = 0; i < W/16; ++i) {
@@ -194,7 +235,9 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
                 #pragma unroll
                 for (int b = 0; b < 2; ++b) {
                     float &x = scores[j].x[2*a+b];
-                    x = 8*j+2*t+b < valid ? x*score_scale : -CUDART_INF_F;
+                    float factor=row_scale[a];
+                    if constexpr(FP8) factor*=key_scale[j/2];
+                    x = 8*j+2*t+b < valid ? x*factor : -CUDART_INF_F;
 #ifdef MW_DIAGNOSTICS
                     if (8*j+2*t+b < valid && !isfinite(x)) asm volatile("trap;");
 #endif
@@ -276,4 +319,13 @@ const void *select_fp8(int width,int dtype) {
 #define PICK(d) case d: return dtype==MW_FP16 ? (const void*)dense<d,__half,true> : (const void*)dense<d,__nv_bfloat16,true>
     switch(width) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); default: return nullptr; }
 #undef PICK
+}
+
+
+const void *select_rotary(int d,int type) {
+    if(d==64) return type==MW_FP16 ? (const void*)dense<64,__half,false,true>
+                                    : (const void*)dense<64,__nv_bfloat16,false,true>;
+    if(d==128) return type==MW_FP16 ? (const void*)dense<128,__half,false,true>
+                                     : (const void*)dense<128,__nv_bfloat16,false,true>;
+    return nullptr;
 }

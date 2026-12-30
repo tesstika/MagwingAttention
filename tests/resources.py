@@ -40,7 +40,8 @@ def main():
         mapping(d)
         # PV reduces 16 elements per instruction. Packed QK reduces 32.
         hmma = block.count("HMMA.16816.F32")
-        fp8="Lb1E" in symbol
+        fp8="Lb1ELb0E" in symbol
+        rotary="Lb0ELb1E" in symbol
         if fp8:
             mapping(((d+31)//32)*16)
         assert hmma == (2 if fp8 else 4)*(d//16)*(n//16), symbol
@@ -53,9 +54,10 @@ def main():
         resources = dict(re.findall(r"(\w+):(\d+)",line))
         assert resources["STACK"] == resources["LOCAL"] == "0", line
         assert int(resources["SHARED"]) == 2*n*(2*d+(((d+31)//32)*32 if fp8 else 2*d)), line
-        print(d,dtype,1+fp8,n,hmma,line)
-        seen.add((d,dtype,fp8))
-    assert seen == {(d,t,f) for f in (False,True) for d in (64,80,96,128,160) for t in ("FP16","BF16")}
+        print(d,dtype,1+fp8,rotary,n,hmma,line)
+        seen.add((d,dtype,fp8,rotary))
+    assert seen == {(d,t,f,r) for f,r in ((False,False),(False,True),(True,False))
+                    for d in ((64,128) if r else (64,80,96,128,160)) for t in ("FP16","BF16")}
 
 
 if __name__ == "__main__":

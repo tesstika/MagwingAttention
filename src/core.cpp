@@ -9,7 +9,12 @@ struct mw_plan {
     const void *function;
     dim3 grid;
     int device;
-    PackSet pack;
+    PackSet pack, rotary_pack;
+    const void *rotary, *copy;
+    int d;
+    dim3 query_grid, copy_grid;
+    uint64_t pk, pv, pks, pqs;
+    mw_kv_layout_v1 kv;
     dim3 mean_grid, key_grid;
     uint64_t q, k, qs, ks, scratch;
 };
@@ -47,37 +52,56 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
     p.geometry.nk = x->lkv;
     p.geometry.scale = x->scale;
     p.grid = dim3(unsigned((x->lq + 63)/64), unsigned(x->h), unsigned(x->b));
+    auto align=[](uint64_t size) {return (size+255)&~uint64_t(255);};
+    p.d=int(x->d);
+    p.copy=select_copy();
+    p.copy_grid=p.grid;
+    uint64_t blocks=(x->lkv*(x->d/8)+255)/256;
+    p.copy_grid.x=unsigned(blocks>65535 ? 65535 : blocks);
+    p.pv=align(p.span[1]);
+    p.rotary=select_rotary(p.d,x->dtype);
     if (x->algorithm == MW_E4M3) {
-        const int n=x->d==80 ? 64 : 32;
-        if (x->lkv > int64_t(INT32_MAX)*n) return MW_INVALID;
+        if (x->lkv > int64_t(INT32_MAX)*16 || x->lq > int64_t(INT32_MAX)*8) return MW_INVALID;
+        p.rotary_pack=select_rotary_pack(p.d,x->dtype);
+        p.query_grid=p.grid;
+        p.query_grid.x=unsigned((x->lq+7)/8);
         p.function=select_fp8(int(x->d),x->dtype);
         p.pack=select_pack(int(x->d),x->dtype);
         p.mean_grid=p.key_grid=p.grid;
         p.mean_grid.x=unsigned(x->d/8);
-        p.key_grid.x=unsigned((x->lkv+n-1)/n);
+        p.key_grid.x=unsigned((x->lkv+15)/16);
         uint64_t heads=x->b*x->h, width=(x->d+31)/32*32;
-        auto align=[](uint64_t size) {return (size+255)&~uint64_t(255);};
         // Each dense input span is <= INT64_MAX and packing uses <= 60% of it.
         p.q=align(heads*x->d*4);
         p.k=p.q+align(heads*x->lq*width);
         p.qs=p.k+align(heads*x->lkv*width);
-        p.ks=p.qs+align(heads*p.grid.x*4);
+        p.ks=p.qs+align(heads*x->lq*4);
         p.scratch=p.ks+align(heads*p.key_grid.x*4);
         if (p.scratch>INT64_MAX) return MW_INVALID;
+        p.pk=p.q;
+        p.pks=p.pk+align(heads*x->lkv*width);
+        p.pv=p.pks+align(heads*p.key_grid.x*4);
+        p.pqs=align(heads*x->lq*width);
+        p.kv.run_workspace_bytes=p.pqs+align(heads*x->lq*4);
     }
+    // Two separately aligned, valid signed spans can sum to exactly 2^64.
+    // Preserve ordinary attention support even when packing is impossible.
+    const uint64_t value_bytes=align(p.span[2]);
+    p.kv.storage_bytes=p.pv>UINT64_MAX-value_bytes ? UINT64_MAX : p.pv+value_bytes;
     int major, minor;
     if (cudaGetDevice(&p.device) != cudaSuccess) return MW_INIT;
     if (p.device != x->device) return MW_INVALID;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, p.device) ||
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, p.device)) return MW_INIT;
-    if (major != 8 || minor != 9) return MW_UNSUPPORTED;
+    const int sm=major*10+minor, targets[]={MW_TARGETS};
+    bool native=false;
+    for(int arch:targets) native|=arch==sm;
+    if(!native || (p.scratch && sm<89)) return MW_UNSUPPORTED;
     cudaFuncAttributes attr{};
-    if (cudaFuncGetAttributes(&attr, p.function) || attr.binaryVersion != 89) return MW_INIT;
-    if (p.scratch) {
-        const void *prep[]={p.pack.mean,p.pack.query,p.pack.key};
-        for(auto f : prep)
-            if(cudaFuncGetAttributes(&attr,f) || attr.binaryVersion!=89) return MW_INIT;
-    }
+    const void *functions[]={p.function,p.copy,p.pack.mean,p.pack.query,p.pack.key,
+        p.rotary,p.rotary_pack.mean,p.rotary_pack.query,p.rotary_pack.key};
+    for(auto f:functions)
+        if(f && (cudaFuncGetAttributes(&attr,f) || attr.binaryVersion!=sm)) return MW_INIT;
     *out = static_cast<mw_plan *>(std::malloc(sizeof(p)));
     if (!*out) return MW_INIT;
     **out = p;
@@ -85,38 +109,140 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
     return MW_OK;
 }
 
-mw_status __cdecl mw_run_v1(const mw_plan *p, const void *q, const void *k, const void *v,
-                            void *o, void *work, uint64_t bytes, mw_stream_t stream) {
-    if (!p) return MW_INVALID;
-    if (!p->scratch && (bytes || work)) return MW_WORKSPACE;
-    const uintptr_t a[] = {uintptr_t(q),uintptr_t(k),uintptr_t(v),uintptr_t(o)};
-    for (int i = 0; i < 4; ++i)
-        if (!a[i] || (a[i]&15) || a[i] > UINTPTR_MAX-p->span[i]) return MW_INVALID;
-    for (int i = 0; i < 3; ++i)
-        if (a[3] < a[i]+p->span[i] && a[i] < a[3]+p->span[3]) return MW_INVALID;
-    auto g=const_cast<Geometry *>(&p->geometry);
-    void *qs=nullptr,*ks=nullptr;
-    if (p->scratch) {
-        uintptr_t w=uintptr_t(work);
-        if (!w || (w&255) || bytes<p->scratch || w>UINTPTR_MAX-p->scratch) return MW_WORKSPACE;
-        for(int i=0;i<4;++i)
-            if(w<a[i]+p->span[i] && a[i]<w+p->scratch) return MW_WORKSPACE;
-        auto base=static_cast<unsigned char *>(work);
-        void *pq=base+p->q,*pk=base+p->k;
-        qs=base+p->qs;
-        ks=base+p->ks;
-        void *mean[]={g,&k,&work};
-        void *query[]={g,&q,&work,&pq,&qs};
-        void *key[]={g,&k,&work,&pk,&ks};
-        if(cudaLaunchKernel(p->pack.mean,p->mean_grid,dim3(256),mean,0,stream) ||
-           cudaLaunchKernel(p->pack.query,p->grid,dim3(256),query,0,stream) ||
-           cudaLaunchKernel(p->pack.key,p->key_grid,dim3(256),key,0,stream)) return MW_LAUNCH;
-        q=pq;
-        k=pk;
+namespace {
+struct Span {
+    const void *ptr;
+    uint64_t size;
+    bool valid(unsigned alignment) const {
+        return ptr && !(uintptr_t(ptr)%alignment) && uintptr_t(ptr)<=UINTPTR_MAX-size;
     }
-    void *args[] = {g, &q, &k, &v, &o, &qs, &ks};
-    return cudaLaunchKernel(p->function, p->grid, dim3(128), args, 0, stream)
-        == cudaSuccess ? MW_OK : MW_LAUNCH;
+    bool overlaps(Span b) const {
+        return uintptr_t(ptr)<uintptr_t(b.ptr)+b.size && uintptr_t(b.ptr)<uintptr_t(ptr)+size;
+    }
+};
+
+mw_status run(const mw_plan *p,const void *q,const void *k,const void *v,void *o,
+              void *work,uint64_t bytes,mw_stream_t stream,const void *storage,
+              const mw_rotary_v1 *options) {
+    if(!p) return MW_INVALID;
+    Geometry g=p->geometry;
+    Span output{o,p->span[3]};
+    uint64_t required=storage ? p->kv.run_workspace_bytes : p->scratch;
+    Span tmp{work,required};
+    if(required ? (!tmp.valid(256) || bytes<required) : (bytes || work)) return MW_WORKSPACE;
+    if(!output.valid(16)) return MW_INVALID;
+    if(required && tmp.overlaps(output)) return MW_WORKSPACE;
+    Span input[]={{q,p->span[0]},{k,p->span[1]},{v,p->span[2]}};
+    if(storage) {
+        input[1]={storage,p->kv.storage_bytes};
+        if(!input[1].valid(256)) return MW_WORKSPACE;
+    }
+    for(int i=0;i<(storage?2:3);++i) {
+        if(!input[i].valid(16) || output.overlaps(input[i])) return MW_INVALID;
+        if(required && tmp.overlaps(input[i])) return MW_WORKSPACE;
+    }
+    mw_rotary_v1 rot{};
+    if(options) {
+        if(!p->rotary) return MW_UNSUPPORTED;
+        if(uintptr_t(options)%8) return MW_INVALID;
+        rot=*options;
+        if(rot.pairing<0 || rot.pairing>1 || rot.rotary_dim<2 || rot.rotary_dim>p->d ||
+           rot.rotary_dim%2 || !(rot.eps>0) || !std::isfinite(rot.eps) ||
+           ((rot.gamma_q || rot.gamma_k) && (rot.gamma_dtype<1 || rot.gamma_dtype>3))) return MW_INVALID;
+        uint64_t nq=g.nq*rot.rotary_dim*2,nk=g.nk*rot.rotary_dim*2;
+        uint64_t item=rot.gamma_dtype==MW_FP32 ? 4 : 2;
+        Span extra[]={{rot.cos_q,nq},{rot.sin_q,nq},{rot.cos_k,nk},{rot.sin_k,nk},
+                      {rot.gamma_q,item*p->d},{rot.gamma_k,item*p->d}};
+        for(int i=0;i<6;++i) {
+            if(i>=4 && !extra[i].ptr) continue;
+            if(!extra[i].valid(i>=4 ? unsigned(item) : 4) || output.overlaps(extra[i])) return MW_INVALID;
+            if(required && tmp.overlaps(extra[i])) return MW_WORKSPACE;
+        }
+    }
+    const void *qs=nullptr,*ks=nullptr;
+    if(storage) {
+        auto base=static_cast<const unsigned char *>(storage);
+        k=base+p->pk;
+        v=base+p->pv;
+        if(p->scratch) ks=base+p->pks;
+        for(int i=1;i<=2;++i) {
+            g.step[i][1]=g.nk*p->d;
+            g.step[i][2]=p->d;
+        }
+    }
+    if(p->scratch) {
+        auto pack=options ? p->rotary_pack : p->pack;
+        auto base=static_cast<unsigned char *>(work);
+        void *pq=storage ? base : base+p->q;
+        qs=base+(storage ? p->pqs : p->qs);
+        void *query[]={&g,&q,&work,&pq,&qs,&rot};
+        if(cudaLaunchKernel(pack.query,p->query_grid,dim3(256),query,0,stream)) return MW_LAUNCH;
+        q=pq;
+        if(!storage) {
+            void *pk=base+p->k;
+            ks=base+p->ks;
+            void *mean[]={&g,&k,&work,&rot};
+            void *key[]={&g,&k,&work,&pk,&ks,&rot};
+            auto grid=p->mean_grid;
+            if(options) grid.x=1;
+            if(cudaLaunchKernel(pack.mean,grid,dim3(256),mean,0,stream) ||
+               cudaLaunchKernel(pack.key,p->key_grid,dim3(512),key,0,stream)) return MW_LAUNCH;
+            k=pk;
+        }
+    }
+    void *args[]={&g,&q,&k,&v,&o,&qs,&ks,&rot};
+    auto kernel=options && !p->scratch ? p->rotary : p->function;
+    return cudaLaunchKernel(kernel,p->grid,dim3(128),args,0,stream)==cudaSuccess ? MW_OK : MW_LAUNCH;
+}
+}
+
+mw_status __cdecl mw_kv_sizes_v1(const mw_plan *p,mw_kv_layout_v1 *out) {
+    if(!p || !out || uintptr_t(out)%8 || p->kv.storage_bytes>INT64_MAX) return MW_INVALID;
+    *out=p->kv;
+    return MW_OK;
+}
+
+mw_status __cdecl mw_prepare_kv_v1(const mw_plan *p,const void *k,const void *v,
+                                    void *storage,uint64_t bytes,mw_stream_t stream) {
+    if(!p) return MW_INVALID;
+    Span dst{storage,p->kv.storage_bytes}, key{k,p->span[1]}, value{v,p->span[2]};
+    if(!dst.valid(256) || bytes<dst.size || dst.size>INT64_MAX) return MW_WORKSPACE;
+    if(!key.valid(16) || !value.valid(16) || dst.overlaps(key) || dst.overlaps(value)) return MW_INVALID;
+    Geometry g=p->geometry;
+    auto base=static_cast<unsigned char *>(storage);
+    void *pk=base+p->pk,*pv=base+p->pv;
+    // Initialize alignment holes too. The byte tensor has deterministic contents.
+    if(cudaMemsetAsync(storage,0,dst.size,stream)) return MW_LAUNCH;
+    if(p->scratch) {
+        mw_rotary_v1 rot{};
+        void *ks=base+p->pks;
+        void *avg[]={&g,&k,&storage};
+        void *args[]={&g,&k,&storage,&pk,&ks,&rot};
+        if(cudaLaunchKernel(p->pack.mean,p->mean_grid,dim3(256),avg,0,stream) ||
+           cudaLaunchKernel(p->pack.key,p->key_grid,dim3(512),args,0,stream)) return MW_LAUNCH;
+        pk=nullptr;
+    }
+    int width=p->d/8;
+    void *args[]={&g,&k,&v,&pk,&pv,&width};
+    return cudaLaunchKernel(p->copy,p->copy_grid,dim3(256),args,0,stream)==cudaSuccess ? MW_OK : MW_LAUNCH;
+}
+
+mw_status __cdecl mw_run_prepacked_v1(const mw_plan *p,const void *q,const void *storage,
+                                      uint64_t length,void *o,void *work,uint64_t bytes,mw_stream_t s) {
+    if(!p) return MW_INVALID;
+    if(!storage || p->kv.storage_bytes>INT64_MAX || length<p->kv.storage_bytes) return MW_WORKSPACE;
+    return run(p,q,nullptr,nullptr,o,work,bytes,s,storage,nullptr);
+}
+
+mw_status __cdecl mw_run_v1(const mw_plan *p,const void *q,const void *k,const void *v,
+                            void *o,void *work,uint64_t bytes,mw_stream_t s) {
+    return run(p,q,k,v,o,work,bytes,s,nullptr,nullptr);
+}
+
+mw_status __cdecl mw_run_rotary_v1(const mw_plan *p,const void *q,const void *k,const void *v,
+                                   void *o,void *work,uint64_t bytes,const mw_rotary_v1 *r,mw_stream_t s) {
+    if(!r) return MW_INVALID;
+    return run(p,q,k,v,o,work,bytes,s,nullptr,r);
 }
 
 mw_status __cdecl mw_destroy_plan_v1(mw_plan *p) {

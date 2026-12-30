@@ -1,5 +1,5 @@
 // No import library for the core. Exercise explicit loader ownership in a live context.
-#include "magwing_attn.h"
+#include "magwing_ops.h"
 #include <windows.h>
 #include <cuda_runtime_api.h>
 #include <cstdio>
@@ -22,6 +22,10 @@ int wmain(int argc, wchar_t **argv) {
         SYMBOL(mw_create_plan_v1);
         SYMBOL(mw_run_v1);
         SYMBOL(mw_destroy_plan_v1);
+        SYMBOL(mw_kv_sizes_v1);
+        SYMBOL(mw_prepare_kv_v1);
+        SYMBOL(mw_run_prepacked_v1);
+        SYMBOL(mw_run_rotary_v1);
         REQUIRE(mw_abi_version() == 65536);
         mw_desc_v1 a{};
         a.size_bytes = sizeof a;

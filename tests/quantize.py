@@ -29,7 +29,7 @@ def check(d,dt):
     mean=read(b*h*d,t.float32).view(b,h,1,d)
     t.testing.assert_close(mean,k.float().mean(2,keepdim=True),rtol=0,atol=5e-6)
     a,c=[read(b*h*r*width,t.uint8).view(b,h,r,width) for r in (n,m)]
-    for x,packed,block in ((q.float(),a,64),(k.float()-mean,c,64 if d==80 else 32)):
+    for x,packed,block in ((q.float(),a,1),(k.float()-mean,c,16)):
         scales=read(b*h*((x.size(2)+block-1)//block),t.float32).view(b,h,-1)
         sat=0
         for i,z in enumerate(x.split(block,2)):

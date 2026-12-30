@@ -1,6 +1,7 @@
-# MagwingAttention 0.2.0
+# MagwingAttention 0.3.0
 
-An experimental dense attention DLL for Windows x64 and NVIDIA SM 8.9.
+An experimental dense attention DLL for Windows x64 and NVIDIA GPUs.
+Only SM 8.9 has been tested on hardware.
 It computes non-causal forward inference with FP16 or BF16 input and output,
 FP32 softmax statistics and FP32 accumulators. The core has no Torch or Python
 dependency. Use stock attention as the baseline. This release makes no speed
@@ -23,7 +24,17 @@ python -B tests\resources.py build\magwing_attn.dll
 ```
 
 Set `-DBUILD_TESTING=OFF` for the core alone. The target uses a static MSVC
-CRT, the CUDA shared runtime link library and native SM 8.9 code only.
+CRT, the CUDA shared runtime link library and native SM 8.9 code by default.
+For the compile-only matrix use a separate build directory.
+
+```powershell
+cmake -S . -B build-multi -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF '-DMW_CUDA_ARCHS=80;86;89;120'
+cmake --build build-multi -v
+```
+
+The runtime requires a matching native target. SM 8.0, 8.6 and 12.0
+are compile-only and unverified on hardware. Plans on Ampere reject
+algorithm 2 with MW_UNSUPPORTED before any kernel launch.
 The tested CUDA 13.5.79 link produced only KERNEL32.dll direct imports.
 CUDA still requires a compatible runtime and driver on the host. Inspect
 each new build and its loaded modules before distribution. No toolkit,
@@ -32,7 +43,7 @@ driver, Torch or other binaries are shipped here.
 ## Native contract
 
 Use [the C header](include/magwing_attn.h) and link the import library.
-The four undecorated cdecl exports use ABI 1.0, encoded as 0x00010000.
+The four original undecorated cdecl exports use ABI 1.0, encoded as 0x00010000.
 Zero-initialize the 240-byte descriptor, set size_bytes, abi_major=1, the
 current device ordinal, dtype, algorithm=MW_DENSE, dimensions, all four
 strides and a finite scale (normally 1/sqrt(D)). The size can exceed 240
@@ -52,7 +63,7 @@ metadata on creation and pointer alignment and overlap on run.
 Create plans before capture. Algorithm 1 has zero scratch and requires NULL
 and 0 for workspace and bytes. Algorithm 2 requires caller-owned scratch
 as described below. Use one immutable plan from multiple streams
-with distinct outputs. The run call enqueues one kernel on the borrowed
+with distinct outputs. The run call enqueues work on the borrowed
 stream. It never waits for completion. Check asynchronous errors at your
 own fence. Keep all tensors alive through completion, keep plan and code
 loaded through graph destruction, then destroy on the originating device.
@@ -92,9 +103,9 @@ scratch aligned to 256 bytes. Do not overlap any tensor or another active
 call. Missing, undersized, misaligned or overlapping storage returns
 MW_WORKSPACE (4) before enqueue. The extension names this status
 MW_STATUS_INSUFFICIENT_WORKSPACE. The workspace holds per-channel means,
-packed queries, centered keys and two sets of scales. The current call
-overwrites these values on the supplied stream. There is no reuse of
-quantized inputs across invocations. D=80 uses 96 packed columns. Use
+packed queries, centered keys and FP32 scales per query row and per 16 keys. The current call
+overwrites these values on the supplied stream. The ordinary run path repacks
+both inputs on each invocation. D=80 uses 96 packed columns. Use
 finite inputs with representable centered values, scales, logits and
 accumulators. Extreme BF16 inputs can exceed the FP32 intermediate range.
 
@@ -223,5 +234,76 @@ The timing gate requires eight accepted pairs in each order, at least
 13 candidate wins, 10% lower median latency, a positive paired savings
 interval and a gain above the noise rule. Missing cells and lengths below
 1024 stay on stock. Passing microbenchmarks alone cannot qualify a model.
+
+## Additive operations
+
+Include [magwing_ops.h](include/magwing_ops.h). The same descriptor,
+device, stream and ownership rules apply. Both algorithms support static
+K/V. Query `mw_kv_sizes_v1` for storage and **run** scratch separately.
+Use independent 256-byte aligned device allocations. Dense run scratch
+is null and zero. `mw_prepare_kv_v1` snapshots K and V into opaque
+storage with separate, aligned, head-major sections. Dense K and V are
+ready for the shared memory swizzle. Algorithm 2 retains centered packed
+keys, their channel means, scales and full precision input V. After this,
+`mw_run_prepacked_v1` needs only Q, storage, output and run scratch.
+It skips all key preparation. The ordinary and prepacked workspaces
+have different layouts. Query sizes for every plan.
+
+Keep storage immutable and alive through all readers and graph replays.
+Record a CUDA event after prepare. Each consumer stream must wait on
+that event before first use. Protect allocator lifetime across streams
+and give concurrent calls separate scratch. Rebuild on changes to prompt,
+weights, adapters, K/V content, device, dtype, B, H, Lkv, D, algorithm
+or library build. Lq, Q layout and attention scale may vary. Raw C and
+Torch operators trust the caller to match opaque bytes to their metadata.
+Byte count alone cannot identify the format. Never deserialize untrusted
+storage. The Torch helper keeps the configuration with its byte tensor.
+
+```python
+cache = mw.StaticKV(k, v, algorithm=1)
+out = cache(q)
+# Equivalent low-level calls
+data = mw.prepare_kv(k, v, 1)
+out = mw.sdpa_prepacked(q, data, k.size(2), q.size(-1)**-0.5, 1)
+```
+
+`mw_run_rotary_v1` accepts D=64 or 128 with the ordinary plan workspace.
+For each Q and K row, compute x times rsqrt(mean(x²) + eps) times gamma
+in FP32. Epsilon must be positive finite. Null gamma means ones. Non-null
+vectors have D contiguous elements, shared over heads, both with the
+declared FP16, BF16 or FP32 type. Pair the first even R channels (2 ≤ R ≤ D)
+as either (2i,2i+1) or (i,i+R/2). Rotate to (a cos − b sin, b cos + a sin).
+Other channels retain their normalized values. Supply contiguous FP32
+cosine and sine tables per sequence, each [L,R/2], on the same device.
+No position indexing, phase generation or table normalization is implicit.
+Pass an empty tensor for omitted Torch gamma. Pairing is 0 for interleaved
+and 1 for split-half.
+
+```python
+out = mw.rotary(q, k, v, cos_q, sin_q, cos_k, sin_k, gamma_q, gamma_k,
+                1e-6, 0, q.size(-1)**-0.5, 1)
+```
+
+These low-level inference operations fail explicitly on invalid plans.
+Warm each configuration before capture. The rotary and static paths are
+separate. Run additional tests and synthetic timings as follows.
+
+```powershell
+python -B tests\ops.py rotary.jsonl
+python -B tests\ops.py --contracts
+python -B benchmarks\extensions.py > extensions.jsonl
+python -B benchmarks\extensions.py --reuse24 > reuse24.jsonl
+python -B benchmarks\interleaved.py > interleaved.jsonl
+```
+
+The extension harness pairs forced Flash with prepared reuse or an
+interleaved RMSNorm and rotary pipeline. It records preparation and
+ordinary non-reuse calls separately. With `--reuse24`, time eight groups of
+24 calls per arm, charging one preparation per candidate group. Report
+per-call latency including preparation. The supplementary interleaved
+protocol uses ten 20-call bursts per arm in each slot to examine
+sensitivity to sustained power differences. Keep these records separate
+from uninterrupted pairs. Inspect rejection
+reasons, retained order counts and paired intervals before using results.
 
 Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE).

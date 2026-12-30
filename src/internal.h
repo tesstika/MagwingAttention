@@ -1,5 +1,5 @@
 #pragma once
-#include "magwing_attn.h"
+#include "magwing_ops.h"
 #include <cuda_runtime.h>
 
 struct Geometry {
@@ -9,7 +9,10 @@ struct Geometry {
 };
 const void *select_kernel(int width, int dtype);
 
-
 struct PackSet { const void *mean, *query, *key; };
 PackSet select_pack(int width, int dtype);
 const void *select_fp8(int width, int dtype);
+
+const void *select_copy();
+const void *select_rotary(int width,int dtype);
+PackSet select_rotary_pack(int width,int dtype);

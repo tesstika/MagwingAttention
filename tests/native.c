@@ -8,7 +8,7 @@ static_assert(std::is_same_v<cudaStream_t, mw_stream_t>);
 #include <cuda_runtime_api.h>
 _Static_assert(_Generic((cudaStream_t)0, mw_stream_t: 1, default: 0), "stream ABI");
 #endif
-#include "magwing_e4m3.h"
+#include "magwing_ops.h"
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -54,6 +54,15 @@ static int exercise(int d, int dtype, cudaStream_t stream) {
     REJECT(lq,0,MW_INVALID);
     REJECT(lkv,INT64_MAX,MW_INVALID);
     REJECT(b,0,MW_INVALID);
+    if(d==64) {
+        mw_desc_v1 huge=x;
+        huge.lkv=INT64_MAX/2/d;
+        for(int i=1;i<=2;++i) huge.stride[i][0]=huge.stride[i][1]=huge.lkv*d;
+        mw_kv_layout_v1 impossible;
+        CHECK(!mw_create_plan_v1(&huge,&plan,&bytes));
+        CHECK(mw_kv_sizes_v1(plan,&impossible)==MW_INVALID);
+        CHECK(!mw_destroy_plan_v1(plan));
+    }
     CHECK(mw_create_plan_v1(&x,&plan,&bytes) == MW_OK && plan && !bytes);
     unsigned short *q, *v, *o, cpu[65*160];
     size_t size = 65*d*sizeof(*q);
@@ -80,6 +89,14 @@ static int exercise(int d, int dtype, cudaStream_t stream) {
     for (int i=0; i<65*d; ++i) CHECK(cpu[i] == one);
     CHECK(!mw_destroy_plan_v1(plan));
     x.algorithm=MW_E4M3;
+    int major,minor;
+    CHECK(!cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,0));
+    CHECK(!cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,0));
+    if(major*10+minor<89) {
+        REJECT(algorithm,MW_E4M3,MW_STATUS_UNSUPPORTED);
+        CHECK(!cudaFree(q) && !cudaFree(v) && !cudaFree(o));
+        return 0;
+    }
     CHECK(!mw_create_plan_v1(&x,&plan,&bytes) && bytes && !(bytes%256));
     void *work;
     CHECK(!cudaMalloc(&work,bytes));
@@ -96,6 +113,26 @@ static int exercise(int d, int dtype, cudaStream_t stream) {
     CHECK(!cudaMemcpyAsync(cpu,o,size,cudaMemcpyDeviceToHost,stream));
     CHECK(!cudaStreamSynchronize(stream));
     for (int i=0; i<65*d; ++i) CHECK(cpu[i] == one);
+    mw_kv_layout_v1 layout;
+    CHECK(!mw_kv_sizes_v1(plan,&layout) && layout.storage_bytes%256==0);
+    CHECK(layout.run_workspace_bytes<bytes && layout.run_workspace_bytes%256==0);
+    void *data;
+    CHECK(!cudaMalloc(&data,layout.storage_bytes));
+    CHECK(mw_prepare_kv_v1(plan,q,v,data,layout.storage_bytes-1,stream)==MW_WORKSPACE);
+    CHECK(mw_prepare_kv_v1(plan,q,v,q,layout.storage_bytes,stream)==MW_INVALID);
+    CHECK(!mw_prepare_kv_v1(plan,q,v,data,layout.storage_bytes,stream));
+    CHECK(mw_run_prepacked_v1(plan,q,data,layout.storage_bytes,o,work,
+                              layout.run_workspace_bytes-1,stream)==MW_WORKSPACE);
+    CHECK(mw_run_prepacked_v1(plan,q,data,layout.storage_bytes,o,data,bytes,stream)==MW_WORKSPACE);
+    CHECK(mw_run_prepacked_v1(plan,q,data,layout.storage_bytes,data,work,bytes,stream)==MW_INVALID);
+    CHECK(!mw_run_prepacked_v1(plan,q,data,layout.storage_bytes,o,work,bytes,stream));
+    mw_rotary_v1 invalid={0};
+    CHECK(mw_run_rotary_v1(plan,q,q,v,o,work,bytes,&invalid,stream)==
+          ((d==64 || d==128) ? MW_INVALID : MW_UNSUPPORTED));
+    CHECK(!cudaMemcpyAsync(cpu,o,size,cudaMemcpyDeviceToHost,stream));
+    CHECK(!cudaStreamSynchronize(stream));
+    for (int i=0; i<65*d; ++i) CHECK(cpu[i] == one);
+    CHECK(!cudaFree(data));
     CHECK(!mw_destroy_plan_v1(plan));
     CHECK(!cudaFree(work));
     CHECK(!cudaFree(q) && !cudaFree(v) && !cudaFree(o));
@@ -110,6 +147,6 @@ int main(void) {
     for (int i=0; i<5; ++i)
         for (int t=1; t<=2; ++t) CHECK(!exercise(widths[i],t,s));
     CHECK(!cudaStreamDestroy(s));
-    puts("20 native variants passed");
+    puts("native dense and E4M3 capability tests passed");
     return 0;
 }

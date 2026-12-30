@@ -166,3 +166,55 @@ against independent tensor calculations. The grid also compares the final
 answer to unfused FP32 attention on original inputs. Large changes of
 winner for peaked logits, among other failures, disqualified automatic
 use. Do not infer model quality from a fast synthetic cell.
+
+## 2026-12-30 · v0.2.1 and v0.3
+
+The implementation baseline is this project's v0.2. The preceding
+online recurrence, key translation identity, CUDA Programming Guide and
+PTX ISA references still apply. No external attention implementation,
+test, template or tuning table was consulted.
+
+### Finer scaling
+
+For each query i, a warp computes s_i = max_c |q_ic| / 448. For each
+group of up to 16 valid centered keys, combine the 16 warp maxima to
+obtain t_j in the same units. Keep the prior zero and subnormal rules.
+The m16n8k32 fragment assigns two query rows eight rows apart to each
+lane. Two adjacent eight-column results share a K scale. Apply
+s_i t_j scale log2(e) to each FP32 score before selecting the maximum.
+The dense path has no scale arrays. The additional resolution does not
+remove mantissa rounding or winner changes at high logit scales.
+
+### Persistent storage
+
+For input [B,L,H,D] map (b,l,h,c) to ((b H + h) L + l) D + c, copying
+16-byte segments. This is the identity for physical [B,H,L,D]. Dense
+staging performs the XOR permutation on entry to shared memory as usual.
+For approximate scores, the key mean and packed keys depend only on K
+and the representation. Partition aligned storage into means, key bytes,
+key scales and canonical V. Only packed queries and their scales remain
+in per-run scratch. Moving the producer to a preceding stream operation
+requires the caller to enforce a happens-before edge and retain storage.
+
+### Normalization and rotations
+
+The pinned RMS formula and two-dimensional rotation in the API are the
+starting identities. Pair enumeration covers the prefix exactly once
+and adjacent pairs cover the even remainder. Sum both squares per lane,
+reduce across the warp, normalize the full row, multiply gamma and then
+apply the supplied 2 by 2 rotation to prefix pairs. Dense Q uses shared
+space before the pipeline starts. Dense K transforms loaded rows in place,
+so each query block repeats that work. Both operands round once to the
+input type before dense MMA. The E4M3 path recomputes the transformed
+key both during the mean pass and while subtracting that mean in packing.
+Neither path writes an intermediate normalized or rotated Q/K tensor to
+global memory. This trades compute for memory traffic and requires timing.
+
+### Targets
+
+Only SM 8.9 was physically tested. Compile the E4M3 conversion and score
+instruction only from SM 8.9 upward. Validate the runtime device and
+compiled image before returning a plan. The SM 12.0 compile reported
+eight spill bytes per direction for D=128 dense with a three-block
+minimum. A two-block minimum removes these spills. SM 8.0, 8.6 and 12.0
+remain compile-only.

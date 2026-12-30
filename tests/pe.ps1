@@ -8,8 +8,15 @@ $Imports = @($Output | ForEach-Object {
 $Exports = @($Output | ForEach-Object {
     if ($_ -match '^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(\S+)') { $Matches[1] }
 })
-$Expected = @('mw_abi_version','mw_create_plan_v1','mw_destroy_plan_v1','mw_run_v1')
+$Expected = @('mw_abi_version','mw_create_plan_v1','mw_destroy_plan_v1','mw_run_v1','mw_kv_sizes_v1','mw_prepare_kv_v1','mw_run_prepacked_v1','mw_run_rotary_v1')
 if (Compare-Object -CaseSensitive $Expected $Exports) { throw "Unexpected exports $Exports" }
+for ($Index=0; $Index -lt $Expected.Count; ++$Index) {
+    $Ordinal = $Index + 1
+    $Symbol = $Expected[$Index]
+    if (!($Output -cmatch "^\s+$Ordinal\s+[0-9A-F]+\s+[0-9A-F]+\s+$Symbol\s*$")) {
+        throw "Unexpected ordinal for $Symbol"
+    }
+}
 if ($Imports.Count -ne 1 -or $Imports[0] -ne "KERNEL32.dll") { throw "Unexpected imports $Imports" }
 Write-Output "Direct imports $Imports"
 Write-Output "Exports $Exports"
