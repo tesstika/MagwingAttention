@@ -1,4 +1,4 @@
-# MagwingAttention 0.1.1
+# MagwingAttention 0.2.0
 
 An experimental dense attention DLL for Windows x64 and NVIDIA SM 8.9.
 It computes non-causal forward inference with FP16 or BF16 input and output,
@@ -49,8 +49,9 @@ be disjoint from all inputs. Callers guarantee storage, dtype, current
 device and context, stream validity and lifetime. The library checks
 metadata on creation and pointer alignment and overlap on run.
 
-Create plans before capture. Scratch size is always zero. Pass NULL and 0
-for workspace and bytes. Use one immutable plan from multiple streams
+Create plans before capture. Algorithm 1 has zero scratch and requires NULL
+and 0 for workspace and bytes. Algorithm 2 requires caller-owned scratch
+as described below. Use one immutable plan from multiple streams
 with distinct outputs. The run call enqueues one kernel on the borrowed
 stream. It never waits for completion. Check asynchronous errors at your
 own fence. Keep all tensors alive through completion, keep plan and code
@@ -76,7 +77,32 @@ See [derivation and assumptions](DERIVATION_LOG.md). For D=128,
 budget. The default 32-key variant was faster in local tuning probes.
 Use finite inputs in a range where dot products, scaled logits and
 accumulators remain finite. No training, dropout, bias, causal mask, GQA,
-packed ragged input or FP8 is implemented in the DLL.
+packed ragged input or FP8 output is implemented in the DLL.
+
+## Experimental E4M3 scores
+
+**Research only. The E4M3 grid failed its numerical limits.** Keep stock
+dispatch for unqualified shapes. Algorithm 1 remains the default. Include
+[the extension constants](include/magwing_e4m3.h) and explicitly request
+MW_E4M3 (2) to study approximate Q/K multiplication. The original C header
+and ABI are unchanged. Its zero-scratch comment applies to MW_DENSE.
+
+For algorithm 2 provide at least the reported number of bytes of CUDA
+scratch aligned to 256 bytes. Do not overlap any tensor or another active
+call. Missing, undersized, misaligned or overlapping storage returns
+MW_WORKSPACE (4) before enqueue. The extension names this status
+MW_STATUS_INSUFFICIENT_WORKSPACE. The workspace holds per-channel means,
+packed queries, centered keys and two sets of scales. The current call
+overwrites these values on the supplied stream. There is no reuse of
+quantized inputs across invocations. D=80 uses 96 packed columns. Use
+finite inputs with representable centered values, scales, logits and
+accumulators. Extreme BF16 inputs can exceed the FP32 intermediate range.
+
+The compiled bridge accepts `mw.select(q,k,v,algorithm=2)` for explicit
+experiments. It allocates disjoint, stream-local scratch from the Torch
+allocator for each functional invocation, including capture. Prewarm the
+same algorithm and shape. A successful launch does not imply a quality
+pass. The offline table has no authority to alter application dispatch.
 
 ## Optional PyTorch bridge
 
@@ -174,5 +200,28 @@ file and pass all files to the summarizer in chronological order.
 Automatic dispatch and the preallocated ctypes call are single-block diagnostics. The native executable
 reports host enqueue time on zero-filled inputs. Keep telemetry and machine
 metadata private. These synthetic tests do not establish end-to-end speed.
+
+For algorithm 2, run the packing check and grid separately. A failed
+numerical grid returns a nonzero exit after writing all fixtures. The
+E4M3 head limits are 0.15 maximum absolute error, 0.05 relative L2 and
+0.9985 minimum cosine. The timing runs below are diagnostic even when
+the grid fails. Keep each comparison's resume files separate.
+
+```powershell
+python -B tests\quantize.py
+python -B tests\grid.py fp8.jsonl --fp8
+$env:MW_COMPARE = "flash-e4m3"
+python -B benchmarks\trace.py > trace2.jsonl
+python -B benchmarks\paired.py > flash2.jsonl
+python -B benchmarks\gates.py fp8.jsonl build\magwing_attn.dll build\_magwing_attn_torch.pyd flash2.jsonl
+$env:MW_COMPARE = "dense-e4m3"
+python -B benchmarks\paired.py > dense2.jsonl
+python -B benchmarks\summarize.py dense2.jsonl
+```
+
+The timing gate requires eight accepted pairs in each order, at least
+13 candidate wins, 10% lower median latency, a positive paired savings
+interval and a gain above the noise rule. Missing cells and lengths below
+1024 stay on stock. Passing microbenchmarks alone cannot qualify a model.
 
 Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE).

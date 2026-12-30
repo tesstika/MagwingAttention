@@ -3,7 +3,7 @@ from contextlib import nullcontext
 import json
 import torch as t
 from torch.nn.attention import sdpa_kernel, SDPBackend
-from workloads import shapes, inputs, setup, mw
+from workloads import shapes, inputs, setup, mw, algorithm
 
 
 @t.inference_mode()
@@ -13,7 +13,7 @@ def main():
     with t.cuda.stream(stream):
         for shape in shapes:
             args = inputs(shape)
-            fn,label = mw.select(*args)
+            fn,label = mw.select(*args,algorithm=algorithm)
             assert label.startswith("sm89")
             for backend in ("auto","flash","candidate"):
                 with sdpa_kernel(SDPBackend.FLASH_ATTENTION) if backend == "flash" else nullcontext():
@@ -31,6 +31,8 @@ def main():
                     assert rows
                     if backend == "flash":
                         assert choice == int(SDPBackend.FLASH_ATTENTION)
+                    if backend == "candidate" and algorithm==2:
+                        assert len(rows)==4 and "center" in rows[0][0] and "Lb1E" in rows[-1][0]
                     if backend == "candidate":
                         assert any("dense" in r[0] for r in rows)
     mw.close()

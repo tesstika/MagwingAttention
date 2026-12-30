@@ -13,7 +13,7 @@ import time
 import pynvml as nv
 import torch as t
 from torch.nn.attention import sdpa_kernel, SDPBackend
-from workloads import shapes, inputs, setup, mw
+from workloads import shapes, inputs, setup, mw, comparison, algorithm
 
 now = time.perf_counter
 budget = C.CDLL(str(mw.path.with_name("budget.dll")))
@@ -101,23 +101,31 @@ def bench(shape, complete):
     stream = t.cuda.current_stream()
     stream.synchronize()
     begin = now()
-    fn,label = mw.select(*args[0])
+    fn,label = mw.select(*args[0],algorithm=algorithm)
     plan_us = (now()-begin)*1e6
     assert label.startswith("sm89")
     out = [t.empty(x[0].shape,device="cuda",dtype=x[0].dtype) for x in args]
-    plan = mw.prepare(*args[0],shape[-1]**-.5)[0]
+    descriptor=mw.descriptor(*args[0],shape[-1]**-.5,algorithm=algorithm)
+    plan,size=mw.P(),mw.U()
+    assert not mw.dll.mw_create_plan_v1(C.byref(descriptor),C.byref(plan),C.byref(size))
+    work=t.empty(size.value,device="cuda",dtype=t.uint8)
+    base=mw.select(*args[0])[0] if comparison=="dense-e4m3" else mw.stock
     def direct(params):
         assert mw.dll.mw_run_v1(*params) == 0
     native = [functools.partial(direct,(plan,*(z.data_ptr() for z in x),y.data_ptr(),
-                                        None,0,stream.cuda_stream)) for x,y in zip(args,out)]
-    calls = {"A":[functools.partial(mw.stock,*x) for x in args],
+                                        work.data_ptr() if size.value else None,size.value,stream.cuda_stream)) for x,y in zip(args,out)]
+    calls = {"A":[functools.partial(base,*x) for x in args],
              "B":[functools.partial(fn,*x) for x in args]}
     with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
         for i in range(300):
             for name in "AB":
                 calls[name][i%2]()
         stream.synchronize()
-    emit(dict(shape=shape,label=label,plan_us=plan_us,auto=arm(calls["A"]),core=arm(native)))
+    auto=arm([functools.partial(mw.stock,*x) for x in args])
+    emit(dict(shape=shape,label=label,plan_us=plan_us,auto=auto,core=arm(native),
+              scratch=size.value,comparison=comparison))
+    assert not mw.dll.mw_destroy_plan_v1(plan)
+    del native,work,out
     order = ["AB","BA"]*8
     random.Random(2026+sum(shape)).shuffle(order)
     # Retry misses in subsequent processes when executing a single sweep.
@@ -139,7 +147,7 @@ def bench(shape, complete):
                         stream.synchronize()
                 pair = {name:arm(calls[name]) for name in names}
                 reasons = invalid(pair["A"],pair["B"])
-                emit(dict(shape=shape,index=index,order=names,attempt=attempt,
+                emit(dict(shape=shape,index=index,order=names,comparison=comparison,attempt=attempt,
                           rejected=reasons,**pair))
                 if not reasons:
                     break
@@ -165,7 +173,7 @@ def main():
               tf32=knobs.allow_tf32,fp16_acc=knobs.allow_fp16_accumulation,
               reduced=knobs.allow_fp16_reduced_precision_reduction,
               deterministic=t.are_deterministic_algorithms_enabled(),inference=t.is_inference_mode_enabled(),
-              stream=stream.cuda_stream,seed=2026,layout="BLHD",dtype="float16",scratch=0,
+              stream=stream.cuda_stream,seed=2026,layout="BLHD",dtype="float16",comparison=comparison,
               warm=300,prime=10,timed=200,rewarm_seconds=float(os.getenv("MW_REWARM_SECONDS","2.75")),
               attempts=int(os.getenv("MW_ATTEMPTS","8")),packages={d.name:d.version for d in importlib.metadata.distributions()}))
     completed = {shape:set() for shape in shapes}
@@ -173,6 +181,7 @@ def main():
         with open(path, encoding="utf-8-sig") as file:
             for line in file:
                 record = json.loads(line)
+                assert record.get("comparison","flash-dense")==comparison
                 if "index" in record and not record["rejected"]:
                     completed[tuple(record["shape"])].add(record["index"])
     with t.cuda.stream(stream):

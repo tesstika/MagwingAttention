@@ -8,6 +8,7 @@ static_assert(std::is_same_v<cudaStream_t, mw_stream_t>);
 #include <cuda_runtime_api.h>
 _Static_assert(_Generic((cudaStream_t)0, mw_stream_t: 1, default: 0), "stream ABI");
 #endif
+#include "magwing_e4m3.h"
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -37,7 +38,7 @@ static int exercise(int d, int dtype, cudaStream_t stream) {
     REJECT(abi_major,2,MW_BAD_ABI);
     REJECT(size_bytes,239,MW_BAD_ABI);
     REJECT(abi_minor,1,MW_BAD_ABI);
-    REJECT(algorithm,2,MW_UNSUPPORTED);
+    REJECT(algorithm,3,MW_UNSUPPORTED);
     REJECT(d,40,MW_UNSUPPORTED);
     REJECT(dtype,3,MW_UNSUPPORTED);
     REJECT(flags,1,MW_INVALID);
@@ -78,6 +79,25 @@ static int exercise(int d, int dtype, cudaStream_t stream) {
     CHECK(!cudaStreamSynchronize(stream));
     for (int i=0; i<65*d; ++i) CHECK(cpu[i] == one);
     CHECK(!mw_destroy_plan_v1(plan));
+    x.algorithm=MW_E4M3;
+    CHECK(!mw_create_plan_v1(&x,&plan,&bytes) && bytes && !(bytes%256));
+    void *work;
+    CHECK(!cudaMalloc(&work,bytes));
+    CHECK(!cudaMemsetAsync(o,0x55,size,stream));
+    CHECK(mw_run_v1(plan,q,q,v,o,work,bytes-1,stream)==MW_STATUS_INSUFFICIENT_WORKSPACE);
+    CHECK(mw_run_v1(plan,q,q,v,o,NULL,bytes,stream)==MW_WORKSPACE);
+    CHECK(mw_run_v1(plan,q,q,v,o,(char*)work+1,bytes,stream)==MW_WORKSPACE);
+    CHECK(mw_run_v1(plan,q,q,v,o,q,bytes,stream)==MW_WORKSPACE);
+    CHECK(mw_run_v1(plan,q,q,v,o,o,bytes,stream)==MW_WORKSPACE);
+    CHECK(!cudaMemcpyAsync(cpu,o,size,cudaMemcpyDeviceToHost,stream));
+    CHECK(!cudaStreamSynchronize(stream));
+    for (int i=0; i<65*d; ++i) CHECK(cpu[i] == 0x5555);
+    CHECK(!mw_run_v1(plan,q,q,v,o,work,bytes,stream));
+    CHECK(!cudaMemcpyAsync(cpu,o,size,cudaMemcpyDeviceToHost,stream));
+    CHECK(!cudaStreamSynchronize(stream));
+    for (int i=0; i<65*d; ++i) CHECK(cpu[i] == one);
+    CHECK(!mw_destroy_plan_v1(plan));
+    CHECK(!cudaFree(work));
     CHECK(!cudaFree(q) && !cudaFree(v) && !cudaFree(o));
     return 0;
 }
@@ -90,6 +110,6 @@ int main(void) {
     for (int i=0; i<5; ++i)
         for (int t=1; t<=2; ++t) CHECK(!exercise(widths[i],t,s));
     CHECK(!cudaStreamDestroy(s));
-    puts("10 native variants passed");
+    puts("20 native variants passed");
     return 0;
 }

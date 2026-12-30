@@ -5,10 +5,10 @@ import magwing_attn as mw
 
 
 @t.no_grad()
-def main():
+def main(algorithm):
     t.manual_seed(42)
     args = tuple(t.randn(1,2,65,64,dtype=t.float16,device="cuda") for _ in range(3))
-    fn,label = mw.select(*args)
+    fn,label = mw.select(*args,algorithm=algorithm)
     expected = fn(*args)
     print(label)
     print("triton importable",importlib.util.find_spec("triton") is not None)
@@ -27,4 +27,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(1)
+    main(2)

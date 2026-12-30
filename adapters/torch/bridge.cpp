@@ -7,7 +7,7 @@
 #include <torch/csrc/stable/library.h>
 #include <torch/csrc/stable/tensor.h>
 #include <torch/csrc/stable/ops.h>
-#include "magwing_attn.h"
+#include "magwing_e4m3.h"
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -23,7 +23,8 @@ struct Order {
         return std::memcmp(&a,&b,sizeof(a)) < 0;
     }
 };
-std::map<mw_desc_v1,mw_plan *,Order> plans;
+struct Entry { mw_plan *plan; uint64_t bytes; };
+std::map<mw_desc_v1,Entry,Order> plans;
 std::mutex gate;
 decltype(&mw_create_plan_v1) create_plan;
 decltype(&mw_destroy_plan_v1) destroy_plan;
@@ -58,7 +59,7 @@ PyObject *bind_core(PyObject *, PyObject *path) {
     Py_RETURN_NONE;
 }
 
-mw_plan *resolve(const mw_desc_v1 &desc, mw_stream_t stream) {
+Entry resolve(const mw_desc_v1 &desc, mw_stream_t stream) {
     std::lock_guard lock(gate);
     check(run_plan != nullptr,"load the core first");
     auto it = plans.find(desc);
@@ -69,16 +70,15 @@ mw_plan *resolve(const mw_desc_v1 &desc, mw_stream_t stream) {
     mw_plan *plan = nullptr;
     uint64_t bytes = 0;
     auto status = create_plan(&desc,&plan,&bytes);
-    if (status == MW_UNSUPPORTED) return nullptr;
+    if (status == MW_UNSUPPORTED) return {};
     check(status==MW_OK,"invalid or unavailable attention plan");
     try {
-        check(!bytes,"unexpected scratch requirement");
-        plans.emplace(desc,plan);
+        plans.emplace(desc,Entry{plan,bytes});
     } catch (...) {
         destroy_plan(plan);
         throw;
     }
-    return plan;
+    return {plan,bytes};
 }
 
 mw_stream_t current(int device) {
@@ -86,13 +86,14 @@ mw_stream_t current(int device) {
 }
 
 Tensor sdpa(Tensor q, Tensor k, Tensor v, double scale, int64_t algorithm) {
-    check(algorithm==MW_DENSE && q.is_cuda() && q.dim()==4,"expected dense CUDA attention");
+    check((algorithm==MW_DENSE || algorithm==MW_E4M3) && q.is_cuda() && q.dim()==4,"expected dense CUDA attention");
     auto dtype = q.scalar_type();
     check(dtype==ScalarType::Half || dtype==ScalarType::BFloat16,"unsupported dtype");
     auto shape = q.sizes();
     mw_desc_v1 x{};
     x.size_bytes = sizeof x;
-    x.abi_major = x.algorithm = 1;
+    x.abi_major = 1;
+    x.algorithm = int(algorithm);
     x.device = q.get_device();
     x.dtype = dtype==ScalarType::Half ? MW_FP16 : MW_BF16;
     x.scale = float(scale);
@@ -123,10 +124,11 @@ Tensor sdpa(Tensor q, Tensor k, Tensor v, double scale, int64_t algorithm) {
     accel::DeviceGuard guard(x.device);
     auto stream = current(x.device);
     auto plan = resolve(x,stream);
-    check(plan!=nullptr,"unsupported plan");
+    check(plan.plan!=nullptr,"unsupported plan");
     Tensor out = torch::stable::new_empty(q,shape);
-    check(run_plan(plan,q.const_data_ptr(),k.const_data_ptr(),v.const_data_ptr(),
-                   out.mutable_data_ptr(),nullptr,0,stream)==MW_OK,"attention enqueue failed");
+    Tensor work = plan.bytes ? torch::stable::new_empty(q,{int64_t(plan.bytes/2)}) : out;
+    check(run_plan(plan.plan,q.const_data_ptr(),k.const_data_ptr(),v.const_data_ptr(),
+                   out.mutable_data_ptr(),plan.bytes ? work.mutable_data_ptr() : nullptr,plan.bytes,stream)==MW_OK,"attention enqueue failed");
     return out;
 }
 
@@ -140,7 +142,7 @@ PyObject *prepare(PyObject *, PyObject *data) {
         std::memcpy(&x,ptr,sizeof(x));
         check(x.device>=0 && x.device<128,"invalid device");
         accel::DeviceGuard guard(x.device);
-        return PyBool_FromLong(resolve(x,current(x.device))!=nullptr);
+        return PyBool_FromLong(resolve(x,current(x.device)).plan!=nullptr);
     } catch (const std::exception &e) {
         PyErr_SetString(PyExc_RuntimeError,e.what());
         return nullptr;
@@ -154,7 +156,7 @@ PyObject *clear(PyObject *, PyObject *) {
         while (!plans.empty()) {
             auto it = plans.begin();
             accel::DeviceGuard guard(it->first.device);
-            check(!destroy_plan(it->second),"destroy failed");
+            check(!destroy_plan(it->second.plan),"destroy failed");
             plans.erase(it);
         }
         Py_RETURN_NONE;

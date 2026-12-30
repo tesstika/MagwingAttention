@@ -45,8 +45,8 @@ _cache = {}
 _lock = threading.Lock()
 
 
-def descriptor(q, k, v, scale, out=None):
-    x = Descriptor(240, 1, 0, 0, q.device.index, types.index(q.dtype)+1, 1)
+def descriptor(q, k, v, scale, out=None, algorithm=1):
+    x = Descriptor(240, 1, 0, 0, q.device.index, types.index(q.dtype)+1, algorithm)
     x.b, x.h, x.lq, x.d = q.shape
     x.lkv, x.scale = k.size(2), scale
     for i, t in enumerate((q, k, v)):
@@ -88,7 +88,7 @@ def close():
 
 
 def metadata(q, k, v, scale, algorithm):
-    if algorithm != 1:
+    if algorithm not in (1,2):
         return "algorithm"
     if not math.isfinite(scale) or abs(scale) > 3.40282346e38:
         return "scale"
@@ -143,14 +143,15 @@ def select(q, k, v, attn_mask=None, dropout_p=0., is_causal=False, *,
               "autocast" if torch.is_autocast_enabled("cuda") else
               "extent" if factor is None else metadata(q, k, v, factor, algorithm)
               or storage(q, k, v))
-    if not reason and not bridge.prepare(bytes(descriptor(q, k, v, factor))):
+    if not reason and not bridge.prepare(bytes(descriptor(q, k, v, factor, algorithm=algorithm))):
         reason = "plan"
     if reason:
         def fallback(a, b, c):
             return stock(a, b, c, attn_mask, dropout_p, is_causal,
                          scale=scale, enable_gqa=enable_gqa)
         return fallback, "stock/" + reason
-    label = f"sm89/dense/{q.dtype}/d{q.size(3)}"
+    kind = "dense" if algorithm == 1 else "e4m3"
+    label = f"sm89/{kind}/{q.dtype}/d{q.size(3)}"
     return (lambda a, b, c: op(a, b, c, factor, algorithm)), label
 
 

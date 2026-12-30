@@ -124,3 +124,45 @@ base-two exponential and FP32-accumulating half and bfloat tensor products.
 The extension is tested with fake tensors, changing-shape compilation,
 nondefault streams and alternating graph inputs. Independent review remains
 pending.
+
+
+## 2026-12-30 · v0.2 · E4M3 Q/K experiment
+
+The tiling and online recurrence follow the earlier entries. We used the
+key-smoothing observation in [SageAttention](https://arxiv.org/abs/2410.02367),
+and NVIDIA's [PTX ISA](https://docs.nvidia.com/cuda/parallel-thread-execution/)
+sections on cvt, m16n8k32 fragment distribution, mma.sync and cp.async.
+Synchronization and stream ordering follow the
+[CUDA Programming Guide](https://docs.nvidia.com/cuda/cuda-programming-guide/).
+No external attention code, tuning data, build or test templates were used.
+
+For each head, subtract the mean of the valid keys in each channel. For a
+fixed query the score shift is the same dot product with the mean in
+every column. A common shift cancels between numerator and denominator
+before rounding. No analogous query subtraction is made. Quantization
+breaks this exact invariance, particularly around competing maxima.
+
+Split the per-channel sum into 32 disjoint row progressions and reduce
+in FP32. A block then holds one complete query or key tile across a
+maximum reduction. Its dequantization scale is the absolute maximum
+divided by 448, or one for a zero block. Keep a positive subnormal floor
+when division underflows. Use finite-saturating nearest E4M3 conversion.
+Rows beyond the tile contribute zero and internal D=80 padding contributes
+16 zero bytes per row. Padding never enters the mean. Retain one scale per
+64 query rows and one per key tile. Separate workspace regions start on
+256-byte boundaries, with no external sequence padding requirement.
+
+Four adjacent bytes fit one lane word. Each quadruple of lanes covers
+16 features, so the existing 16-bit matrix load geometry can address
+packed keys at half the padded width. A 32-feature reduction gives two
+16-feature halves in the same row ownership as before. FP16 partial
+sums are unsafe because even 448 squared is 200704. The m16n8k32 score
+product accumulates to FP32 and applies both scales and the base-two
+attention factor before normalization. V, probability conversion and
+FP32 output accumulation retain the dense scheme.
+
+Validation compares packed bytes, block scales, zero padding and key means
+against independent tensor calculations. The grid also compares the final
+answer to unfused FP32 attention on original inputs. Large changes of
+winner for peaked logits, among other failures, disqualified automatic
+use. Do not infer model quality from a fast synthetic cell.

@@ -8,7 +8,7 @@ def inputs(d=64,n=65,dt=t.float16):
     return tuple(t.randn(2,z,8,d,dtype=dt,device="cuda").transpose(1,2) for z in (n,77,77))
 
 
-def streams(dt,d):
+def streams(dt,d,algorithm):
     a,b = inputs(d,65,dt),inputs(d,65,dt)
     main = t.cuda.current_stream()
     s,u = t.cuda.Stream(),t.cuda.Stream()
@@ -16,7 +16,7 @@ def streams(dt,d):
     s.wait_event(ready)
     u.wait_event(ready)
     with t.cuda.stream(s):
-        fn,label = mw.select(*a)
+        fn,label = mw.select(*a,algorithm=algorithm)
         assert label.startswith("sm89")
         static = tuple(x.clone() for x in a)
         ya = fn(*a)
@@ -68,14 +68,16 @@ def main():
     t.manual_seed(7091)
     args = inputs()
     print("triton present", importlib.util.find_spec("triton") is not None)
-    print("opcheck",t.library.opcheck(mw.op,(*args,0.125,1)),flush=True)
+    for alg in (1,2):
+        print("opcheck",alg,t.library.opcheck(mw.op,(*args,0.125,alg)),flush=True)
     assert mw.select(*args)[1] == "stock/grad"
     with t.no_grad():
         routing(args)
         for dt in mw.types:
             for d in mw.widths:
-                streams(dt,d)
-        for a,kws,why in [(inputs(40),{},"width"), (args,{"algorithm":2},"algorithm"),
+                for alg in (1,2):
+                    streams(dt,d,alg)
+        for a,kws,why in [(inputs(40),{},"width"), (args,{"algorithm":3},"algorithm"),
                           (args,dict(attn_mask=t.ones(65,77,device="cuda",dtype=t.bool)),"mask"),
                           (args,dict(is_causal=True),"causal"),
                           (tuple(z[...,::2] for z in inputs(128)),{},"stride")]:

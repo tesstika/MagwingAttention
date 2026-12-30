@@ -4,13 +4,13 @@
 int main() {
     int max_threads;
     if (cudaDeviceGetAttribute(&max_threads, cudaDevAttrMaxThreadsPerMultiProcessor, 0)) return 1;
-    for (int d : {64,80,96,128,160}) for (int t : {1,2}) {
-        auto f = select_kernel(d,t);
+    for (int alg : {1,2}) for (int d : {64,80,96,128,160}) for (int t : {1,2}) {
+        auto f = alg==1 ? select_kernel(d,t) : select_fp8(d,t);
         int blocks;
         cudaFuncAttributes a{};
         if (cudaFuncGetAttributes(&a,f) ||
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,f,128,0)) return 1;
-        printf("D=%d type=%d regs=%d shared=%zu local=%zu blocks=%d occupancy=%.2f%%\n",
-               d,t,a.numRegs,a.sharedSizeBytes,a.localSizeBytes,blocks,12800.*blocks/max_threads);
+        printf("alg=%d D=%d type=%d regs=%d shared=%zu local=%zu blocks=%d occupancy=%.2f%%\n",
+               alg,d,t,a.numRegs,a.sharedSizeBytes,a.localSizeBytes,blocks,12800.*blocks/max_threads);
     }
 }

@@ -27,6 +27,8 @@ def main():
     sass = dump("-sass")
     info = dump("-res-usage")
     assert "arch = sm_89" in sass
+    assert not re.search(r"(?:LOCAL|STACK):[1-9]",info)
+    assert "F2FP" in sass
     seen = set()
     for block in sass.split("Function : ")[1:]:
         symbol = block.splitlines()[0].strip()
@@ -36,9 +38,13 @@ def main():
         d,n = map(int,match.groups())
         dtype = "BF16" if "bfloat16" in symbol else "FP16"
         mapping(d)
-        # One m16n8k16 per output octet per 16 reduction elements, for QK and PV.
+        # PV reduces 16 elements per instruction. Packed QK reduces 32.
         hmma = block.count("HMMA.16816.F32")
-        assert hmma == 4*(d//16)*(n//16), symbol
+        fp8="Lb1E" in symbol
+        if fp8:
+            mapping(((d+31)//32)*16)
+        assert hmma == (2 if fp8 else 4)*(d//16)*(n//16), symbol
+        assert block.count("QMMA.16832.F32.E4M3.E4M3")== (2*((d+31)//32)*(n//16) if fp8 else 0)
         assert ("HMMA.16816.F32.BF16" in block) == (dtype == "BF16")
         for inst in ("LDSM.16.M88.4","LDSM.16.MT88.4","LDGSTS.E.BYPASS.128",
                      "LDGDEPBAR","DEPBAR.LE","MUFU.EX2"):
@@ -46,10 +52,10 @@ def main():
         line = info.split("Function "+symbol+":",1)[1].strip().splitlines()[0]
         resources = dict(re.findall(r"(\w+):(\d+)",line))
         assert resources["STACK"] == resources["LOCAL"] == "0", line
-        assert int(resources["SHARED"]) == 8*d*n, line
-        print(d,dtype,n,hmma,line)
-        seen.add((d,dtype))
-    assert seen == {(d,t) for d in (64,80,96,128,160) for t in ("FP16","BF16")}
+        assert int(resources["SHARED"]) == 2*n*(2*d+(((d+31)//32)*32 if fp8 else 2*d)), line
+        print(d,dtype,1+fp8,n,hmma,line)
+        seen.add((d,dtype,fp8))
+    assert seen == {(d,t,f) for f in (False,True) for d in (64,80,96,128,160) for t in ("FP16","BF16")}
 
 
 if __name__ == "__main__":

@@ -12,9 +12,12 @@ t.backends.cudnn.allow_tf32 = False
 t.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
 t.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
 t.backends.cuda.matmul.allow_fp16_accumulation = False
+algorithm = 2 if "--fp8" in sys.argv else 1
 seeds = (42, 1337, 2026)
 lengths = [(n,n) for n in (1,63,64,65,77,127,154,255,256,1024,4095,4096,4097)]
 lengths += list(it.product((256,1024,4096),(1,77,154,231))) + [(65,129)]
+if algorithm==2:
+    lengths += [(512,512),(8192,8192)]
 modes = "normal correlated repeated zeros offset channel ties peaked smallscale".split()
 
 
@@ -26,7 +29,8 @@ def cases():
             yield b,h,65,129,d,dtype,layout,"normal"
         for h,n,m in [(10,4096,4096),(10,4096,77),(20,1024,1024),(20,1024,77)]:
             yield 2,h,n,m,d,dtype,layout,"normal"
-        yield 1,1,8192,8192,d,dtype,layout,"normal"
+        if algorithm==1:
+            yield 1,1,8192,8192,d,dtype,layout,"normal"
 
 
 def reference(q, k, v, scale, dt):
@@ -83,12 +87,16 @@ def fixture(b,h,n,m,d,dt,layout,mode,seed):
     elif mode == "smallscale":
         scale *= 0.125
     snapshots = [x.clone() for x in backing[:3]]
-    desc = mw.descriptor(q,k,v,scale,o)
+    desc = mw.descriptor(q,k,v,scale,o,algorithm)
     p, scratch = mw.P(), mw.U()
     assert mw.dll.mw_create_plan_v1(C.byref(desc), C.byref(p), C.byref(scratch)) == 0
-    assert scratch.value == 0
+    length = scratch.value
+    assert (length>0)==(algorithm==2) and length%256==0
+    workspace=t.full((length+512,),179,dtype=t.uint8,device="cuda")
+    ptr=workspace.data_ptr()+256 if length else None
+    assert not length or ptr%256==0
     def run():
-        assert mw.dll.mw_run_v1(p, *(x.data_ptr() for x in data), None, 0,
+        assert mw.dll.mw_run_v1(p, *(x.data_ptr() for x in data), ptr, length,
                                 t.cuda.current_stream().cuda_stream) == 0
     run()
     first = o.clone()
@@ -100,7 +108,7 @@ def fixture(b,h,n,m,d,dt,layout,mode,seed):
         return dict(shape=[b,h,n,m,d],dtype=str(dt),layout=layout,mode=mode,seed=seed,
                     passed=True,diagnostics=True)
     # Same logical rows even when the guarded core output is BLHD.
-    functional = mw.op(q,k,v,scale,1)
+    functional = mw.op(q,k,v,scale,algorithm)
     assert functional.is_contiguous()
     with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
         flash = mw.stock(q,k,v,scale=scale)
@@ -114,7 +122,10 @@ def fixture(b,h,n,m,d,dt,layout,mode,seed):
                (first.view(t.int16) == o.view(t.int16)).all(),
                (functional.view(t.int16) == o.view(t.int16)).all(), t.isfinite(heads).all(),
                t.isfinite(rows).all(), t.isfinite(control).all()]
+    checks += [(workspace[:256]==179).all(), (workspace[-256:]==179).all()]
     limits = (.005,.002,.99999) if dt == t.float16 else (.04,.01,.9999)
+    if algorithm==2:
+        limits = (.15,.05,.9985)
     bad = ((heads[:,0] > limits[0]) | (heads[:,1] > limits[1]) |
            (heads[:,2] < limits[2]) | (heads[:,3] != 0))
     def worst(vals):
@@ -125,7 +136,7 @@ def fixture(b,h,n,m,d,dt,layout,mode,seed):
     assert mw.dll.mw_destroy_plan_v1(p) == 0
     return dict(shape=[b,h,n,m,d], dtype=str(dt), layout=layout, mode=mode, seed=seed,
                 head=values[:6], row=values[6:12], flash=values[12:18], checks=values[18:-1],
-                bad_heads=int(values[-1]), passed=all(values[18:-1]) and not values[-1],
+                workspace=length,algorithm=algorithm,bad_heads=int(values[-1]), passed=all(values[18:-1]) and not values[-1],
                 fp64_ref_max=None if check64 is None else (check64-ref).abs().max().item())
 
 

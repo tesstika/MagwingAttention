@@ -8,3 +8,8 @@ struct Geometry {
     float scale;
 };
 const void *select_kernel(int width, int dtype);
+
+
+struct PackSet { const void *mean, *query, *key; };
+PackSet select_pack(int width, int dtype);
+const void *select_fp8(int width, int dtype);
