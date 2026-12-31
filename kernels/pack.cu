@@ -105,6 +105,7 @@ __global__ void pack(Geometry g,const T *src,const float *mean,unsigned char *ou
     if constexpr(I && !Signed) {
         if(!threadIdx.x) scales[h*gridDim.x+blockIdx.x]=scale;
     } else if(!lane && y<rows) scales[h*rows+y]=scale;
+    [[maybe_unused]] unsigned active=__ballot_sync(0xffffffff,y<rows && c<P);
     if(y<rows && c<P) {
         using Word=std::conditional_t<C==8,uint2,unsigned>;
         Word result;
@@ -116,7 +117,113 @@ __global__ void pack(Geometry g,const T *src,const float *mean,unsigned char *ou
         } else
         for(int j=0;j<C/2;++j)
             reinterpret_cast<unsigned short *>(&result)[j]=encode(val[2*j]/scale,val[2*j+1]/scale);
-        *reinterpret_cast<Word *>(out+(h*rows+y)*P+c)=result;
+        if constexpr(vectorized) {
+            uint2 next=make_uint2(__shfl_xor_sync(active,result.x,1),__shfl_xor_sync(active,result.y,1));
+            if(!(lane&1)) *reinterpret_cast<uint4 *>(out+(h*rows+y)*P+c)=
+                make_uint4(result.x,result.y,next.x,next.y);
+        } else *reinterpret_cast<Word *>(out+(h*rows+y)*P+c)=result;
+    }
+}
+
+// Each warp follows several residue classes modulo 32. Adjacent lanes
+// read complete 16-byte segments. Keep the sum order of the single CTA
+// reduction, including its final butterfly.
+template<int D,class T,bool Mixed>
+__global__ void stripes(Geometry g,const T *k,const T *v,float *scratch) {
+    constexpr int G=D/8, Rows=32/G, Blocks=32/Rows;
+    const int c=threadIdx.x%G*8, lane=threadIdx.x/G;
+    const int tile=blockIdx.x%Blocks;
+    const int which=1+int(Mixed && blockIdx.x>=Blocks);
+    const T *src=(which==2 ? v+blockIdx.z*g.step[2][0]+blockIdx.y*g.step[2][1]
+                           : k+blockIdx.z*g.step[1][0]+blockIdx.y*g.step[1][1])+c;
+    int64_t stride=which==2 ? g.step[2][2] : g.step[1][2];
+    int64_t h=int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
+    float sum[8]={},lo[8],hi[8];
+    #pragma unroll
+    for(int j=0;j<8;++j) { lo[j]=INFINITY; hi[j]=-INFINITY; }
+    #pragma unroll 8
+    for(int64_t y=tile*Rows+lane;y<g.nk;y+=32) {
+        uint4 row=*reinterpret_cast<const uint4 *>(src+y*stride);
+        #pragma unroll
+        for(int j=0;j<8;++j) {
+            float x=float(reinterpret_cast<T *>(&row)[j]);
+            sum[j]+=x;
+            if constexpr(Mixed) {lo[j]=fminf(lo[j],x); hi[j]=fmaxf(hi[j],x);}
+        }
+    }
+    int64_t index=h*(Mixed ? 4 : 1)*32*D+(tile*Rows+lane)*D+c;
+    if(which==2) index+=32*D;
+    #pragma unroll
+    for(int i=0;i<8;i+=4) {
+        *reinterpret_cast<float4 *>(scratch+index+i)=make_float4(sum[i],sum[i+1],sum[i+2],sum[i+3]);
+        if(which==2) {
+            *reinterpret_cast<float4 *>(scratch+index+32*D+i)=make_float4(lo[i],lo[i+1],lo[i+2],lo[i+3]);
+            *reinterpret_cast<float4 *>(scratch+index+64*D+i)=make_float4(hi[i],hi[i+1],hi[i+2],hi[i+3]);
+        }
+    }
+}
+
+template<int D,bool Mixed>
+__global__ void finish_stats(Geometry g,const float *scratch,float *mean,float2 *stats) {
+    int c=blockIdx.x*8+threadIdx.x/32, i=threadIdx.x%32;
+    int64_t h=int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
+    const float *p=scratch+h*(Mixed ? 4 : 1)*32*D+i*D+c;
+    float k=p[0];
+    [[maybe_unused]] float v=0,lo=0,hi=0;
+    if constexpr(Mixed) { v=p[32*D];lo=p[64*D];hi=p[96*D]; }
+    #pragma unroll
+    for(int step=16;step;step/=2) {
+        k+=__shfl_down_sync(0xffffffff,k,step);
+        if constexpr(Mixed) {
+            v+=__shfl_down_sync(0xffffffff,v,step);
+            lo=fminf(lo,__shfl_down_sync(0xffffffff,lo,step));
+            hi=fmaxf(hi,__shfl_down_sync(0xffffffff,hi,step));
+        }
+    }
+    if(!i) {
+        mean[h*D+c]=k/float(g.nk);
+        if constexpr(Mixed) {
+            float m=v/float(g.nk),top=fmaxf(fabsf(lo-m),fabsf(hi-m));
+            stats[h*D+c]=make_float2(m,top==0 ? 1.f : fmaxf(top/448.f,0x1p-149f));
+        }
+    }
+}
+
+// One 32-row stripe per block. Convert contiguous 128-bit vectors, then
+// gather bytes in the same permutation as the packed probability operand.
+template<int D,class T>
+__global__ void transpose_values(Geometry g,const T *v,const float2 *stats,uint4 *dst) {
+    constexpr int G=D/8;
+    int c=(threadIdx.x%G)*8;
+    int64_t h=int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
+    int row=threadIdx.x/G;
+    int64_t y=32LL*blockIdx.x+row;
+    v+=blockIdx.z*g.step[2][0]+blockIdx.y*g.step[2][1];
+    uint4 data=*reinterpret_cast<const uint4 *>(v+y*g.step[2][2]+c);
+    __shared__ unsigned words[32][D/4+1];
+    #pragma unroll
+    for(int j=0;j<8;j+=4) {
+        float a[4];
+        #pragma unroll
+        for(int i=0;i<4;++i) {
+            float2 s=stats[h*D+c+j+i];
+            a[i]=(float(reinterpret_cast<T *>(&data)[j+i])-s.x)/s.y;
+        }
+        words[row][(c+j)/4]=unsigned(encode(a[0],a[1]))|(unsigned(encode(a[2],a[3]))<<16);
+    }
+    __syncthreads();
+    if(threadIdx.x<2*D) {
+        int col=threadIdx.x/2, z=16*(threadIdx.x%2);
+        unsigned packed[4]={};
+        #pragma unroll
+        for(int i=0;i<4;++i) {
+            #pragma unroll
+            for(int j=0;j<4;++j) {
+                unsigned x=words[z+2*i+8*(j/2)+j%2][col/4];
+                packed[i]|=((x>>(8*(col%4)))&255u)<<(8*j);
+            }
+        }
+        dst[(h*gridDim.x+blockIdx.x)*2*D+threadIdx.x]=make_uint4(packed[0],packed[1],packed[2],packed[3]);
     }
 }
 
@@ -242,5 +349,17 @@ static PackSet signed_set() {
 PackSet select_signed(int d,int type) {
 #define PICK(x) case x: return type==MW_FP16 ? signed_set<x,__half>() : signed_set<x,__nv_bfloat16>()
     switch(d) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); default: return {}; }
+#undef PICK
+}
+
+template<int D,class T>
+static ParallelPack parallel_set(bool mixed) {
+    if(mixed) return {(const void*)stripes<D,T,true>,(const void*)finish_stats<D,true>,
+                      (const void*)transpose_values<D,T>};
+    return {(const void*)stripes<D,T,false>,(const void*)finish_stats<D,false>,nullptr};
+}
+ParallelPack select_parallel(int d,int type,bool mixed) {
+#define PICK(x) case x: return type==MW_FP16 ? parallel_set<x,__half>(mixed) : parallel_set<x,__nv_bfloat16>(mixed)
+    switch(d) { PICK(64); PICK(128); default: return {}; }
 #undef PICK
 }

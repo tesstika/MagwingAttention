@@ -317,3 +317,45 @@ produced both barriers. All 128 threads participate. The resource test
 checks for this instruction and the repeat test checks bitwise outputs.
 The four-warp tile was retained after probing an eight-warp layout and
 a tighter D=128 register budget that spilled.
+
+## 0.5.1 · Preparing signed scores
+
+The starting point was the preceding implementation and a per-launch
+profile of its preparation kernels. The arithmetic order of a channel
+sum is observable after rounding to INT8. For each channel, keep 32
+independent sums over rows r, r+32, … for r in [0,32). Assign adjacent
+eight-channel vectors of two or four rows to a warp. A second kernel
+combines these sums by the same descending powers of two as before.
+This keeps every addition in its original order, including for V.
+Combine minima and maxima alongside the V sum. Subtract the final mean
+from the two extrema to find the largest absolute centered value.
+The maximum temporary footprint is 4 × 32 × D floats per head, or
+512 × D bytes. Once the second kernel finishes, stream order permits
+the K packer to overwrite these bytes. We select this path for complete
+32-row groups at lengths of at least 1024 and widths 64 and 128.
+
+Each V input vector holds eight adjacent elements. A 32-row shared
+tile stores the converted bytes four per word with one extra word of
+pitch. A pair of threads gathers each channel's two 16-byte segments
+in the existing MMA order. Adjacent K lanes exchange eight-byte results
+so the even lane can store one aligned 16-byte vector. All lanes in a
+pair belong to the same row and are valid together.
+
+For signed 64-key tiles, four lanes cover a query row, each holding
+four elements of every 16-channel group. Reduce the absolute maximum
+across the four lanes, then round and saturate directly into the IMMA
+fragment. The 32-key D=128 algorithm 3 variant retains separate Q
+packing because inline conversion slowed the complete operation.
+
+For full algorithm 4 tiles the iteration order differs from 0.5.
+Prime stage zero. Load the current K scales, wait for the committed
+copies and rendezvous all 128 threads. Only then issue the next copies
+into the opposite stage and commit them before processing the current
+tile. The next rendezvous orders every read before any subsequent
+overwrite of its stage. The initial wait covers the prime and the final
+iteration issues no data copies. Tail handling retains the two-barrier
+schedule. The resource test distinguishes both schedules in machine code.
+The relevant NVIDIA PTX ISA sections are
+[asynchronous copies](https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-cp-async),
+[CTA barriers](https://docs.nvidia.com/cuda/parallel-thread-execution/#parallel-synchronization-and-communication-instructions-bar)
+and [warp shuffles](https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-shfl-sync).

@@ -1,4 +1,4 @@
-# MagwingAttention 0.5.0
+# MagwingAttention 0.5.1
 
 An experimental dense attention DLL for Windows x64 and NVIDIA GPUs.
 Only SM 8.9 has been tested on hardware.
@@ -104,10 +104,13 @@ only.
 | 3, MW_INT8 | signed INT8, int32 accumulator | FP16/BF16, FP32 accumulator | 80, 86, 89, 120 |
 | 4, MW_INT8_FP8 | signed INT8, int32 accumulator | E4M3, FP16 partials and FP32 running sum | 89, 120 |
 
-Both store a valid-key mean, packed Q and centered K, and one FP32
-scale per row of each operand. Algorithm 4 also stores a mean and scale
-per V channel and packed V in groups of 32 keys. For key lengths divisible by
-64, D=64 uses 64-key tiles on both paths, as does D=128 on algorithm 4.
+Both quantize Q and centered K with one FP32 scale per row. Algorithm 4
+also stores a mean and scale per V channel and packed V in groups of 32
+keys. For key lengths divisible by 64 and within the signed 32-bit range,
+D=64 uses 64-key tiles on both paths, as does D=128 on algorithm 4.
+These variants quantize Q directly in registers and omit its scratch
+buffers. At D=64 and 128, key lengths divisible by 32 and at least 1024
+use a split reduction in the packed K buffer before writing K.
 Other signed paths use 32-key tiles. D=80 pads to 96 for scores only.
 Algorithm 4 resets the FP16 accumulator after each 32-key partial. Its
 packed value layout and probability scale have changed since 0.4. Use finite inputs

@@ -4,9 +4,9 @@ import torch as t
 import magwing_attn as mw
 
 
-def check(d,dt,alg):
+def check(d,dt,alg,m=129):
     t.manual_seed(2026)
-    b,h,n,m=2,3,65,129
+    b,h,n=2,3,65
     q,k,v=[t.randn(b,r,h,d,dtype=dt,device="cuda").transpose(1,2) for r in (n,m,m)]
     k.add_(32)
     k[0,0]=32
@@ -28,8 +28,12 @@ def check(d,dt,alg):
         return dst
     mean=read(b*h*d,t.float32).view(b,h,1,d)
     t.testing.assert_close(mean,k.float().mean(2,keepdim=True),rtol=0,atol=5e-6)
-    a,c=[read(b*h*r*width,t.uint8).view(b,h,r,width) for r in (n,m)]
+    inline=m%64==0 and (alg==4 or alg==3 and d==64) and d in (64,128)
+    a=None if inline else read(b*h*n*width,t.uint8).view(b,h,n,width)
+    c=read(b*h*m*width,t.uint8).view(b,h,m,width)
     for x,packed,block in ((q.float(),a,1),(k.float()-mean,c,16 if alg==2 else 1)):
+        if packed is None:
+            continue
         scales=read(b*h*((x.size(2)+block-1)//block),t.float32).view(b,h,-1)
         sat=0
         for i,z in enumerate(x.split(block,2)):
@@ -67,3 +71,11 @@ for width in mw.widths:
     for dtype in mw.types:
         for algorithm in (2,3,4):
             check(width,dtype,algorithm)
+
+
+# Exercise both the inline and separate Q layouts with split statistics.
+for width in (64,128):
+    for dtype in mw.types:
+        for algorithm in (3,4):
+            for keys in (1024,1056):
+                check(width,dtype,algorithm,keys)

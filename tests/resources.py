@@ -51,7 +51,7 @@ def main():
         assert block.count("QMMA.16832.F16.E4M3.E4M3")== (d//8*(n//32) if pv8 else 0), symbol
         if pv8:
             mapping(16)
-            assert block.count("BAR.SYNC")>=2, symbol
+            assert block.count("BAR.SYNC")== (1 if full else 2), symbol
             assert re.search(r"BAR\.SYNC[^;]+0x1, 0x80",block), symbol
         assert ("HMMA.16816.F32.BF16" in block) == (dtype == "BF16" and not pv8)
         if not pv8:

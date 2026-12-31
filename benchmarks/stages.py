@@ -7,8 +7,8 @@ from workloads import setup, inputs, mw
 @t.inference_mode()
 def run():
     setup()
-    for d in (64,128):
-        q,k,v=inputs((2,10,4096,4096,d))
+    for b,h,n,d in ((2,10,4096,64),(2,10,4096,128),(1,24,4096,128),(1,16,8192,128)):
+        q,k,v=inputs((b,h,n,n,d))
         for alg in (3,4):
             def op():
                 return mw.op(q,k,v,d**-.5,alg)
@@ -23,7 +23,7 @@ def run():
             with t.profiler.profile(activities=[t.profiler.ProfilerActivity.CUDA]) as prof:
                 for _ in range(101):op()
                 t.cuda.synchronize()
-            print(d,alg,'host_us',st.median(host),flush=True)
+            print(b,h,n,d,alg,'host_us',st.median(host),flush=True)
             groups={}
             for e in prof.events():
                 if e.device_type==t.autograd.DeviceType.CUDA:

@@ -22,3 +22,7 @@ struct ValuePack { const void *stats,*encode; };
 ValuePack select_value(int type);
 PackSet select_signed(int width,int type);
 const void *select_int8(int width,int type,bool fp8_value,bool full);
+
+
+struct ParallelPack { const void *reduce,*finish,*values; };
+ParallelPack select_parallel(int width,int type,bool mixed);

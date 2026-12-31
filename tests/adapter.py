@@ -79,6 +79,7 @@ def main():
                     streams(dt,d,alg)
                     if d in (64,128) and alg in (3,4):
                         streams(dt,d,alg,128)
+                        streams(dt,d,alg,1024)
         for a,kws,why in [(inputs(40),{},"width"), (args,{"algorithm":5},"algorithm"),
                           (args,dict(attn_mask=t.ones(65,77,device="cuda",dtype=t.bool)),"mask"),
                           (args,dict(is_causal=True),"causal"),

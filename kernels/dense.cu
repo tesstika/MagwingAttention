@@ -189,6 +189,7 @@ __global__ void __launch_bounds__(128, Signed && (!Full || !PackedV || D==64) &&
 dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, const float *ks, mw_rotary_v1 rot,const float2 *vs) {
     constexpr int W=FP8 ? ((D+31)/32)*16 : D;
     constexpr int count=N*(W/8);
+    constexpr bool Inline=Full && (D==64 || PackedV);
     __shared__ __align__(128) uint4 stages[2][count+(PackedV ? N*(D/16) : N*(D/8))];
     const int lane = threadIdx.x % 32, r = lane/4, t = lane%4;
     const int64_t row = 64LL*blockIdx.x + 16*(threadIdx.x/32) + r;
@@ -201,9 +202,12 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
     }
     [[maybe_unused]] int64_t head=int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
     if constexpr (FP8) {
-        origin[0]=head*g.nq*(W/2);
+        if constexpr(!Inline) {
+            origin[0]=head*g.nq*(W/2);
+            step[0]=W/2;
+        }
         origin[1]=head*g.nk*(W/2);
-        step[0]=step[1]=W/2;
+        step[1]=W/2;
     }
     if constexpr (Rotary) {
         T *buffer=reinterpret_cast<T *>(stages);
@@ -218,16 +222,47 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
         __syncthreads();
     }
     Left query[W/16];
-    #pragma unroll
-    for (int i = 0; i < W/16; ++i) {
+    [[maybe_unused]] float qscale[2];
+    if constexpr(Inline) {
         #pragma unroll
-        for (int a = 0; a < 4; ++a) {
-            int64_t y = row + 8*(a%2);
-            if constexpr (Rotary) {
-                U *buffer=reinterpret_cast<U *>(stages);
-                int ix=place<D>(int(y%64),2*i+a/2);
-                query[i].x[a]=y<g.nq ? buffer[4*ix+t] : 0;
-            } else query[i].x[a] = y < g.nq ? q[origin[0]+y*step[0]+8*i+4*(a/2)+t] : 0;
+        for(int a=0;a<2;++a) {
+            int64_t y=row+8*a;
+            float vals[D/16][4],top=0;
+            #pragma unroll
+            for(int j=0;j<D/16;++j) {
+                uint2 raw={};
+                if(y<g.nq) raw=*reinterpret_cast<const uint2 *>(q+origin[0]+y*step[0]+8*j+2*t);
+                #pragma unroll
+                for(int l=0;l<4;++l) {
+                    vals[j][l]=float(reinterpret_cast<T *>(&raw)[l]);
+                    top=fmaxf(top,fabsf(vals[j][l]));
+                }
+            }
+            top=reduce4(top,true);
+            float scale=top==0 ? 1.f : fmaxf(top/127.f,0x1p-149f);
+            qscale[a]=scale;
+            #pragma unroll
+            for(int j=0;j<D/16;++j) {
+                U word;
+                #pragma unroll
+                for(int l=0;l<4;++l)
+                    reinterpret_cast<signed char *>(&word)[l]=
+                        static_cast<signed char>(max(-127,min(127,__float2int_rn(vals[j][l]/scale))));
+                query[j/2].x[a+2*(j%2)]=word;
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < W/16; ++i) {
+            #pragma unroll
+            for (int a = 0; a < 4; ++a) {
+                int64_t y = row + 8*(a%2);
+                if constexpr (Rotary) {
+                    U *buffer=reinterpret_cast<U *>(stages);
+                    int ix=place<D>(int(y%64),2*i+a/2);
+                    query[i].x[a]=y<g.nq ? buffer[4*ix+t] : 0;
+                } else query[i].x[a] = y < g.nq ? q[origin[0]+y*step[0]+8*i+4*(a/2)+t] : 0;
+            }
         }
     }
     if constexpr (Rotary) __syncthreads();
@@ -243,7 +278,8 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
     if constexpr (FP8) {
         #pragma unroll
         for(int a=0;a<2;++a)
-            if(row+8*a<g.nq) row_scale[a]*=qs[head*g.nq+row+8*a];
+            if constexpr(Inline) row_scale[a]*=qscale[a];
+            else if(row+8*a<g.nq) row_scale[a]*=qs[head*g.nq+row+8*a];
         ks += head*(Signed ? g.nk : (g.nk+15)/16);
     }
     load_stage<PackedV,D,N,W>(stages[0], k, v, step[1], step[2], Full ? N : g.nk);
@@ -253,15 +289,28 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
     // in the group apply the same gain at each step.
     [[maybe_unused]] float partial_mass[2]={};
     for (int64_t start = 0; start < g.nk; start += N, current ^= 1) {
+        [[maybe_unused]] float2 scales[N/8];
+        if constexpr(Full) {
+            #pragma unroll
+            for(int j=0;j<N/8;++j)
+                scales[j]=*reinterpret_cast<const float2 *>(ks+start+8*j+2*t);
+        }
+        // All reads of the previous stage precede this rendezvous. No warp
+        // can start refilling it until the current stage has also arrived.
+        if constexpr(Full && PackedV) {
+            asm volatile("cp.async.wait_group 0; bar.sync 1, 128;" ::: "memory");
+        }
         if (start+N < g.nk) {
             k += N*step[1];
             if constexpr(PackedV) v+=N*(D/4);
             else v+=N*step[2];
             load_stage<PackedV,D,N,W>(stages[current^1], k, v, step[1], step[2], Full ? N : g.nk-start-N);
         }
-        // An empty final group lets the last iteration use the same wait.
-        asm volatile("cp.async.commit_group; cp.async.wait_group 1;" ::: "memory");
-        __syncthreads();
+        if constexpr(Full && PackedV) asm volatile("cp.async.commit_group;" ::: "memory");
+        else {
+            asm volatile("cp.async.commit_group; cp.async.wait_group 1;" ::: "memory");
+            __syncthreads();
+        }
         int valid = Full ? N : int(min(g.nk-start,int64_t(N)));
         if constexpr (Rotary) {
             T *buffer=reinterpret_cast<T *>(stages[current]);
@@ -277,12 +326,7 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
             #pragma unroll
             for(int j=0;j<N/16;++j) key_scale[j]=j*16<valid ? ks[start/16+j] : 0;
         }
-        [[maybe_unused]] float2 scales[N/8];
-        if constexpr(Full) {
-            #pragma unroll
-            for(int j=0;j<N/8;++j)
-                scales[j]=*reinterpret_cast<const float2 *>(ks+start+8*j+2*t);
-        }
+
         Quad scores[N/8] = {};
         [[maybe_unused]] IntegerQuad integers[N/8] = {};
         #pragma unroll
@@ -363,8 +407,8 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
                     add_partial(numerator[2*i+1],weights,b.x[1],b.x[3]);
                 }
             }
-            // Protect the shared V and K buffers until all four warps finish.
-            asm volatile("bar.sync 1, 128;" ::: "memory");
+            // Tail variants issue next-stage copies before their wait.
+            if constexpr(!Full) asm volatile("bar.sync 1, 128;" ::: "memory");
         } else {
             for (int j = 0; j < N/16; ++j) {
                 Left weights;
