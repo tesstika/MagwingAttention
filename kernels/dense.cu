@@ -21,20 +21,32 @@ __device__ __forceinline__ void dot8(IntegerQuad &c,const Left &a,U b0,U b1) {
 #endif
 }
 
-// Each score register pair covers two keys. Gather four consecutive
-// probabilities into a lane word for the k32 left operand.
+// Each score register pair covers two keys. Combine two pairs eight keys
+// apart into a lane word for the k32 left operand.
 __device__ __forceinline__ U probability(const Quad &a,const Quad &b,int row) {
     unsigned short x=0,y=0;
 #if __CUDA_ARCH__ >= 890
     asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(x)
-        : "f"(448.f*a.x[2*row+1]), "f"(448.f*a.x[2*row]));
+        : "f"(3.5f*a.x[2*row+1]), "f"(3.5f*a.x[2*row]));
     asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(y)
-        : "f"(448.f*b.x[2*row+1]), "f"(448.f*b.x[2*row]));
+        : "f"(3.5f*b.x[2*row+1]), "f"(3.5f*b.x[2*row]));
 #endif
-    U both=U(x)|(U(y)<<16);
-    int src=2*(threadIdx.x%2);
-    U lo=__shfl_sync(0xffffffff,both,src,4),hi=__shfl_sync(0xffffffff,both,src+1,4);
-    return threadIdx.x&2 ? (lo>>16)|(hi&0xffff0000u) : (lo&65535u)|(hi<<16);
+    return U(x)|(U(y)<<16);
+}
+
+// Reset the inner accumulator after exactly 32 products. The largest
+// possible absolute sum is 32 * 448 * 3.5 = 50176.
+__device__ __forceinline__ void add_partial(Quad &u,const Left &a,U b0,U b1) {
+#if __CUDA_ARCH__ >= 890
+    U x=0,y=0;
+    asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+        : "+r"(x),"+r"(y)
+        : "r"(a.x[0]),"r"(a.x[1]),"r"(a.x[2]),"r"(a.x[3]),"r"(b0),"r"(b1));
+    float2 l=__half22float2(*reinterpret_cast<__half2 *>(&x));
+    float2 h=__half22float2(*reinterpret_cast<__half2 *>(&y));
+    u.x[0]+=l.x; u.x[1]+=l.y; u.x[2]+=h.x; u.x[3]+=h.y;
+#endif
 }
 
 template<class T>
@@ -106,7 +118,9 @@ __device__ __forceinline__ void stage(uint4 *dst, const U *k, const U *v,
 template<int W, int N>
 __device__ __forceinline__ void copy_tile(uint4 *dst, const U *src, int stride, int64_t left) {
     #pragma unroll
-    for(int i=threadIdx.x; i<N*(W/8); i+=128) {
+    for(int off=0;off<N*(W/8);off+=128) {
+        int i=off+threadIdx.x;
+        if(i>=N*(W/8)) break;
         int y=i/(W/8), col=i%(W/8);
         U ptr=U(__cvta_generic_to_shared(dst+place<W>(y,col)));
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
@@ -126,8 +140,13 @@ __device__ __forceinline__ void fetch(uint4 *dst, const U *k, const U *v, int ks
 template<bool PackedV,int D,int N,int W>
 __device__ __forceinline__ void load_stage(uint4 *dst,const U *k,const U *v,int ks,int vs,int64_t left) {
     if constexpr(PackedV) {
-        static_assert(N==32);
         copy_tile<W,N>(dst,k,ks,left);
+        #pragma unroll
+        for(int i=0;i<N/32;++i) {
+            // V is padded on the final 32-key stripe, but a whole
+            // stripe beyond that allocation must use zero-byte copies.
+            copy_tile<16,D>(dst+N*(W/8)+i*D*2,v+i*D*8,8,left>32*i ? D : 0);
+        }
     } else fetch<D,N,W>(dst,k,v,ks,vs,left);
 }
 
@@ -161,16 +180,16 @@ constexpr bool wide_budget=false;
 #endif
 // One warp updates 16 rows. Four adjacent lanes share two softmax states.
 #ifdef MW_SMALL_D128
-template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, int N = Signed ? 32 : D == 128 && !FP8 ? 16 : (D == 80 ? 64 : 32)>
-__global__ void __launch_bounds__(128, (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 || (D == 128 && !FP8) ? 4 : 3))
+template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, bool Full=false, int N = Signed ? 32 : D == 128 && !FP8 ? 16 : (D == 80 ? 64 : 32)>
+__global__ void __launch_bounds__(128, Signed && (!Full || !PackedV || D==64) && D<=128 && !wide_budget ? 3 : (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 || (D == 128 && !FP8) ? 4 : 3))
 #else
-template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, int N = Signed ? 32 : D == 80 ? 64 : 32>
-__global__ void __launch_bounds__(128, (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 ? 4 : 3))
+template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, bool Full=false, int N = Signed ? 32 : D == 80 ? 64 : 32>
+__global__ void __launch_bounds__(128, Signed && (!Full || !PackedV || D==64) && D<=128 && !wide_budget ? 3 : (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 ? 4 : 3))
 #endif
 dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, const float *ks, mw_rotary_v1 rot,const float2 *vs) {
     constexpr int W=FP8 ? ((D+31)/32)*16 : D;
     constexpr int count=N*(W/8);
-    __shared__ __align__(128) uint4 stages[2][count+(PackedV ? 0 : N*(D/8))];
+    __shared__ __align__(128) uint4 stages[2][count+(PackedV ? N*(D/16) : N*(D/8))];
     const int lane = threadIdx.x % 32, r = lane/4, t = lane%4;
     const int64_t row = 64LL*blockIdx.x + 16*(threadIdx.x/32) + r;
     int64_t origin[4];
@@ -227,19 +246,23 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
             if(row+8*a<g.nq) row_scale[a]*=qs[head*g.nq+row+8*a];
         ks += head*(Signed ? g.nk : (g.nk+15)/16);
     }
-    load_stage<PackedV,D,N,W>(stages[0], k, v, step[1], step[2], g.nk);
+    load_stage<PackedV,D,N,W>(stages[0], k, v, step[1], step[2], Full ? N : g.nk);
     asm volatile("cp.async.commit_group;" ::: "memory");
     int current = 0;
+    // Defer the four-lane sum until the final normalization. All lanes
+    // in the group apply the same gain at each step.
+    [[maybe_unused]] float partial_mass[2]={};
     for (int64_t start = 0; start < g.nk; start += N, current ^= 1) {
         if (start+N < g.nk) {
             k += N*step[1];
-            if constexpr(!PackedV) v+=N*step[2];
-            load_stage<PackedV,D,N,W>(stages[current^1], k, v, step[1], step[2], g.nk-start-N);
+            if constexpr(PackedV) v+=N*(D/4);
+            else v+=N*step[2];
+            load_stage<PackedV,D,N,W>(stages[current^1], k, v, step[1], step[2], Full ? N : g.nk-start-N);
         }
         // An empty final group lets the last iteration use the same wait.
         asm volatile("cp.async.commit_group; cp.async.wait_group 1;" ::: "memory");
         __syncthreads();
-        int valid = int(min(g.nk-start,int64_t(N)));
+        int valid = Full ? N : int(min(g.nk-start,int64_t(N)));
         if constexpr (Rotary) {
             T *buffer=reinterpret_cast<T *>(stages[current]);
             for(int i=threadIdx.x/32;i<valid;i+=4) {
@@ -253,6 +276,12 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
         if constexpr(FP8 && !Signed) {
             #pragma unroll
             for(int j=0;j<N/16;++j) key_scale[j]=j*16<valid ? ks[start/16+j] : 0;
+        }
+        [[maybe_unused]] float2 scales[N/8];
+        if constexpr(Full) {
+            #pragma unroll
+            for(int j=0;j<N/8;++j)
+                scales[j]=*reinterpret_cast<const float2 *>(ks+start+8*j+2*t);
         }
         Quad scores[N/8] = {};
         [[maybe_unused]] IntegerQuad integers[N/8] = {};
@@ -272,7 +301,7 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
         }
         #pragma unroll
         for (int a = 0; a < 2; ++a) {
-            float top = peak[a];
+            float top = peak[a], other = -CUDART_INF_F;
             #pragma unroll
             for (int j = 0; j < N/8; ++j) {
                 #pragma unroll
@@ -280,32 +309,38 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
                     float &x = scores[j].x[2*a+b];
                     float factor=row_scale[a];
                     if constexpr(Signed) {
-                        int column=8*j+2*t+b;
+                        [[maybe_unused]] int column=8*j+2*t+b;
                         x=float(integers[j].x[2*a+b]);
-                        factor*=column<valid ? ks[start+column] : 0.f;
+                        if constexpr(Full) factor*=b ? scales[j].y : scales[j].x;
+                        else factor*=column<valid ? ks[start+column] : 0.f;
                     } else if constexpr(FP8) factor*=key_scale[j/2];
                     x = 8*j+2*t+b < valid ? x*factor : -CUDART_INF_F;
 #ifdef MW_DIAGNOSTICS
                     if (8*j+2*t+b < valid && !isfinite(x)) asm volatile("trap;");
 #endif
-                    top = fmaxf(top,x);
+                    if (Signed && b) other=fmaxf(other,x);
+                    else top=fmaxf(top,x);
                 }
             }
+            if constexpr(Signed) top=fmaxf(top,other);
             top = reduce4(top,true);
             float gain = power2(peak[a]-top);
             peak[a] = top;
-            float total = 0;
+            float total = 0, second = 0;
             #pragma unroll
             for (int j = 0; j < N/8; ++j) {
                 #pragma unroll
                 for (int b = 0; b < 2; ++b) {
                     float &x = scores[j].x[2*a+b];
                     x = power2(x-top);
-                    total += x;
+                    if(Signed && b) second+=x;
+                    else total+=x;
                 }
             }
-            mass[a] = fmaf(mass[a],gain,reduce4(total,false));
+            if constexpr(Signed) partial_mass[a]=fmaf(partial_mass[a],gain,total+second);
+            else mass[a] = fmaf(mass[a],gain,reduce4(total,false));
 #ifdef MW_DIAGNOSTICS
+            if constexpr(Signed) mass[a]=reduce4(partial_mass[a],false);
             if (!isfinite(top) || !isfinite(mass[a]) || mass[a] < 1.f) asm volatile("trap;");
 #endif
             #pragma unroll
@@ -315,42 +350,47 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
             }
         }
         if constexpr(PackedV) {
-            Left weights;
             #pragma unroll
-            for(int a=0;a<4;++a)
-                weights.x[a]=probability(scores[2*(a/2)],scores[2*(a/2)+1],a%2);
-            #pragma unroll
-            for(int i=0;i<D/8;++i) {
-                // V already has column-major k32 fragments. Each four-lane
-                // group reads two contiguous 16-byte halves directly.
-                const U *col=v+(8*i+r)*8+t;
-                product<E4>(numerator[i],weights,col[0],col[4]);
+            for(int j=0;j<N/32;++j) {
+                Left weights;
+                #pragma unroll
+                for(int a=0;a<4;++a)
+                    weights.x[a]=probability(scores[4*j+2*(a/2)],scores[4*j+2*(a/2)+1],a%2);
+                #pragma unroll
+                for(int i=0;i<D/16;++i) {
+                    Left b=matrix<16,false>(stages[current]+count+2*j*D,16*i,0);
+                    add_partial(numerator[2*i],weights,b.x[0],b.x[2]);
+                    add_partial(numerator[2*i+1],weights,b.x[1],b.x[3]);
+                }
             }
-            v+=D*8;
-        } else
-        for (int j = 0; j < N/16; ++j) {
-            Left weights;
-            #pragma unroll
-            for (int a = 0; a < 4; ++a) {
-                const float *p = &scores[2*j+a/2].x[2*(a%2)];
-                weights.x[a] = pair(T(p[0]),T(p[1]));
+            // Protect the shared V and K buffers until all four warps finish.
+            asm volatile("bar.sync 1, 128;" ::: "memory");
+        } else {
+            for (int j = 0; j < N/16; ++j) {
+                Left weights;
+                #pragma unroll
+                for (int a = 0; a < 4; ++a) {
+                    const float *p = &scores[2*j+a/2].x[2*(a%2)];
+                    weights.x[a] = pair(T(p[0]),T(p[1]));
+                }
+                #pragma unroll
+                for (int i = 0; i < D/16; ++i) {
+                    Left b = matrix<D,true>(stages[current]+count,16*j,2*i);
+                    product<T>(numerator[2*i],weights,b.x[0],b.x[1]);
+                    product<T>(numerator[2*i+1],weights,b.x[2],b.x[3]);
+                }
             }
-            #pragma unroll
-            for (int i = 0; i < D/16; ++i) {
-                Left b = matrix<D,true>(stages[current]+count,16*j,2*i);
-                product<T>(numerator[2*i],weights,b.x[0],b.x[1]);
-                product<T>(numerator[2*i+1],weights,b.x[2],b.x[3]);
-            }
+            __syncthreads();
         }
 #ifdef MW_DIAGNOSTICS
         for (auto &piece : numerator)
             for (float x : piece.x)
                 if (!isfinite(x)) asm volatile("trap;");
 #endif
-        __syncthreads();
     }
     #pragma unroll
     for (int a = 0; a < 2; ++a) {
+        if constexpr(Signed) mass[a]=reduce4(partial_mass[a],false);
         int64_t y = row+8*a;
         if (y < g.nq) {
             float inv = 1.f/mass[a];
@@ -360,8 +400,8 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
                 float x=u[0]*inv,z=u[1]*inv;
                 if constexpr(PackedV) {
                     float2 l=vs[8*i+2*t],h=vs[8*i+2*t+1];
-                    x=fmaf(x,l.y/448.f,l.x);
-                    z=fmaf(z,h.y/448.f,h.x);
+                    x=fmaf(x,l.y/3.5f,l.x);
+                    z=fmaf(z,h.y/3.5f,h.x);
                 }
                 o[origin[3]+y*step[3]+4*i+t]=pair(T(x),T(z));
             }
@@ -398,12 +438,16 @@ const void *select_rotary(int d,int type) {
 
 
 template<int D,class T>
-static const void *integer_kernel(bool packed) {
+static const void *integer_kernel(bool packed,bool full) {
+    if constexpr(D==64 || D==128) {
+        if(full) return packed ? (const void*)dense<D,T,true,false,true,true,true,64>
+                               : (const void*)dense<D,T,true,false,true,false,true,(D==128 ? 32 : 64)>;
+    }
     return packed ? (const void*)dense<D,T,true,false,true,true>
                   : (const void*)dense<D,T,true,false,true,false>;
 }
-const void *select_int8(int d,int type,bool packed) {
-#define PICK(x) case x: return type==MW_FP16 ? integer_kernel<x,__half>(packed) : integer_kernel<x,__nv_bfloat16>(packed)
+const void *select_int8(int d,int type,bool packed,bool full) {
+#define PICK(x) case x: return type==MW_FP16 ? integer_kernel<x,__half>(packed,full) : integer_kernel<x,__nv_bfloat16>(packed,full)
     switch(d) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); default: return nullptr; }
 #undef PICK
 }

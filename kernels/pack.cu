@@ -5,22 +5,23 @@
 #include <cuda_bf16.h>
 
 namespace {
-// Eight adjacent channels per block, 32 independent partial sums per channel.
-template<int D, class T>
+// G adjacent channels per block, 32 independent partial sums per channel.
+template<int D, class T,int G=8>
 __global__ void center(Geometry g, const T *k, float *mean) {
-    int c = blockIdx.x * 8 + threadIdx.x % 8;
-    int lane = threadIdx.x / 8;
+    int c = blockIdx.x * G + threadIdx.x % G;
+    int lane = threadIdx.x / G;
     k += blockIdx.z*g.step[1][0]+blockIdx.y*g.step[1][1]+c;
     float sum = 0;
+    #pragma unroll 8
     for (int64_t y=lane; y<g.nk; y+=32) sum += float(k[y*g.step[1][2]]);
-    __shared__ float part[32][8];
-    part[lane][c%8] = sum;
+    __shared__ float part[32][G+1];
+    part[lane][c%G] = sum;
     __syncthreads();
     sum = part[threadIdx.x%32][threadIdx.x/32];
     for (int i=16; i; i/=2) sum += __shfl_down_sync(0xffffffff,sum,i);
     int64_t head = int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
     if (threadIdx.x%32==0)
-        mean[head*D+blockIdx.x*8+threadIdx.x/32] = sum/float(g.nk);
+        mean[head*D+blockIdx.x*G+threadIdx.x/32] = sum/float(g.nk);
 }
 
 __device__ unsigned short encode(float lo, float hi) {
@@ -56,14 +57,16 @@ __global__ void rotary_center(Geometry g,const T *k,float *mean,mw_rotary_v1 rot
     }
 }
 
-// One warp per row. Only K combines maxima across warps.
+// One lane group per row. Only E4M3 keys combine maxima across warps.
 template<int D,class T,int I,bool Rotary=false,bool Signed=false>
 __global__ void pack(Geometry g,const T *src,const float *mean,unsigned char *out,
                      float *scales,mw_rotary_v1 rot) {
-    constexpr int P=(D+31)/32*32, C=P>128 ? 8 : 4;
+    constexpr bool vectorized=Signed && (D==64 || D==128);
+    constexpr int P=(D+31)/32*32, C=P>128 || vectorized ? 8 : 4;
+    constexpr int group=vectorized ? D/C : 32;
     int64_t h=int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
     int64_t rows=I ? g.nk : g.nq;
-    int warp=threadIdx.x/32,lane=threadIdx.x%32;
+    int warp=threadIdx.x/group,lane=threadIdx.x%group;
     int64_t y=int64_t(blockIdx.x)*(I ? 16 : 8)+warp;
     int c=lane*C;
     src+=blockIdx.z*g.step[I][0]+blockIdx.y*g.step[I][1];
@@ -90,7 +93,8 @@ __global__ void pack(Geometry g,const T *src,const float *mean,unsigned char *ou
             }
         }
     }
-    top=largest(top);
+    #pragma unroll
+    for(int i=group/2;i;i/=2) top=fmaxf(top,__shfl_xor_sync(0xffffffff,top,i,group));
     if constexpr(I && !Signed) {
         __shared__ float peaks[16];
         if(!lane) peaks[warp]=top;
@@ -116,22 +120,41 @@ __global__ void pack(Geometry g,const T *src,const float *mean,unsigned char *ou
     }
 }
 
-// Eight channel columns per CTA. Extrema and the sum need just one
+// Sixteen channel columns per CTA. Extrema and the sum need just one
 // traversal since translation preserves the ordering of the samples.
 template<class T>
-__global__ void value_stats(Geometry g,const T *v,float2 *stats) {
-    int c=blockIdx.x*8+threadIdx.x%8;
-    int lane=threadIdx.x/8;
+__global__ void joint_stats(Geometry g,const T *k,const T *v,float *means,float2 *stats) {
+    // Split the grid between K and V. Blocks share no intermediate state.
+    int channels=gridDim.x*8;
+    int tile=blockIdx.x%(gridDim.x/2);
+    int c=tile*16+threadIdx.x%16;
+    int lane=threadIdx.x/16;
+    int64_t h=int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
+    if(blockIdx.x<gridDim.x/2) {
+        k+=blockIdx.z*g.step[1][0]+blockIdx.y*g.step[1][1]+c;
+        float sum=0;
+        #pragma unroll 8
+        for(int64_t y=lane;y<g.nk;y+=32) sum+=float(k[y*g.step[1][2]]);
+        __shared__ float sums[32][17];
+        sums[lane][c%16]=sum;
+        __syncthreads();
+        sum=sums[threadIdx.x%32][threadIdx.x/32];
+        for(int i=16;i;i/=2) sum+=__shfl_down_sync(0xffffffff,sum,i);
+        if(threadIdx.x%32==0)
+            means[h*channels+tile*16+threadIdx.x/32]=sum/float(g.nk);
+        return;
+    }
     v+=blockIdx.z*g.step[2][0]+blockIdx.y*g.step[2][1]+c;
     float sum=0,lo=INFINITY,hi=-INFINITY;
+    #pragma unroll 8
     for(int64_t y=lane;y<g.nk;y+=32) {
         float a=float(v[y*g.step[2][2]]);
         sum+=a;
         lo=fminf(lo,a);
         hi=fmaxf(hi,a);
     }
-    __shared__ float3 part[32][8];
-    part[lane][c%8]=make_float3(sum,lo,hi);
+    __shared__ float3 part[32][17];
+    part[lane][c%16]=make_float3(sum,lo,hi);
     __syncthreads();
     float3 z=part[threadIdx.x%32][threadIdx.x/32];
     for(int i=16;i;i/=2) {
@@ -142,8 +165,7 @@ __global__ void value_stats(Geometry g,const T *v,float2 *stats) {
     if(threadIdx.x%32==0) {
         float mean=z.x/float(g.nk);
         float peak=fmaxf(fabsf(z.y-mean),fabsf(z.z-mean));
-        int64_t head=int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
-        stats[(head*gridDim.x+blockIdx.x)*8+threadIdx.x/32]=
+        stats[h*channels+tile*16+threadIdx.x/32]=
             make_float2(mean,peak==0 ? 1.f : fmaxf(peak/448.f,0x1p-149f));
     }
 }
@@ -153,13 +175,26 @@ template<class T>
 __global__ void value_bytes(Geometry g,const T *v,const float2 *stats,unsigned short *dst,int d) {
     int64_t h=int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
     v+=blockIdx.z*g.step[2][0]+blockIdx.y*g.step[2][1];
-    for(int i=threadIdx.x;i<16*d;i+=256) {
-        int c=i%d;
-        int64_t y=32LL*blockIdx.x+2*(i/d);
+    // Each lane reads four key rows for one channel. The packed word
+    // order matches a score lane, removing all PV shuffles.
+    __shared__ unsigned words[8][164];
+    for(int i=threadIdx.x;i<8*d;i+=256) {
+        int c=i%d, slot=i/d;
+        int64_t y=32LL*blockIdx.x+(slot/4)*16+2*(slot%4);
         float2 s=stats[h*d+c];
-        float a=y<g.nk ? (float(v[y*g.step[2][2]+c])-s.x)/s.y : 0;
-        float b=y+1<g.nk ? (float(v[(y+1)*g.step[2][2]+c])-s.x)/s.y : 0;
-        dst[((h*gridDim.x+blockIdx.x)*d+c)*16+i/d]=encode(a,b);
+        float a[4];
+        #pragma unroll
+        for(int j=0;j<4;++j) {
+            int64_t row=y+(j/2)*8+j%2;
+            a[j]=row<g.nk ? (float(v[row*g.step[2][2]+c])-s.x)/s.y : 0;
+        }
+        words[slot][c]=unsigned(encode(a[0],a[1]))|(unsigned(encode(a[2],a[3]))<<16);
+    }
+    __syncthreads();
+    for(int i=threadIdx.x;i<2*d;i+=256) {
+        int c=i/2, z=4*(i%2);
+        reinterpret_cast<uint4 *>(dst)[(h*gridDim.x+blockIdx.x)*2*d+i]=
+            make_uint4(words[z][c],words[z+1][c],words[z+2][c],words[z+3][c]);
     }
 }
 
@@ -195,13 +230,13 @@ PackSet select_rotary_pack(int d,int type) {
 
 
 ValuePack select_value(int type) {
-    if(type==MW_FP16) return {(const void*)value_stats<__half>,(const void*)value_bytes<__half>};
-    return {(const void*)value_stats<__nv_bfloat16>,(const void*)value_bytes<__nv_bfloat16>};
+    if(type==MW_FP16) return {(const void*)joint_stats<__half>,(const void*)value_bytes<__half>};
+    return {(const void*)joint_stats<__nv_bfloat16>,(const void*)value_bytes<__nv_bfloat16>};
 }
 
 template<int D,class T>
 static PackSet signed_set() {
-    return {(const void*)center<D,T>,(const void*)pack<D,T,0,false,true>,
+    return {(const void*)center<D,T,16>,(const void*)pack<D,T,0,false,true>,
             (const void*)pack<D,T,1,false,true>};
 }
 PackSet select_signed(int d,int type) {

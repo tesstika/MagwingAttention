@@ -262,3 +262,58 @@ can follow the last tile. Divide by the unrounded FP32 mass and restore
 vbar once. The identity before rounding follows from the normalized
 weights summing to one. Quantizing the probabilities changes their sum,
 so the approximation still needs a separate quality test.
+
+## 2026-12-31 · v0.5 · bounded inner sums and two shared stages
+
+The design uses our v0.4 recurrence, the NVIDIA [PTX matrix operand
+layouts](https://docs.nvidia.com/cuda/parallel-thread-execution/#matrix-fragments-for-mma-m16n8k32),
+[matrix multiply and accumulate](https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-mma),
+[asynchronous copies](https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-cp-async),
+[CTA barriers](https://docs.nvidia.com/cuda/parallel-thread-execution/#parallel-synchronization-and-communication-instructions-bar)
+and [CUDA Programming Guide](https://docs.nvidia.com/cuda/cuda-programming-guide/).
+Kernel design and tuning used only first-party code and measurements.
+
+A 32-term dot product with nonnegative weights bounded by p and centered
+values bounded by 448 has absolute sum at most 32 × p × 448. Choose
+p = 448 / 128 = 3.5. Both endpoints are exactly representable in E4M3.
+The maximum tile weight of one maps to 3.5 and rounding a smaller weight
+cannot cross that endpoint. The absolute bound 50,176 is below 65,504,
+even allowing 32 half-precision rounding errors of 32 units each (51,200).
+A factor of 224 would already overflow a single product. Every k32
+instruction starts at zero, including both halves of a 64-key tile.
+Promote its two packed half pairs to four floats before adding to the
+rescaled FP32 numerator. The denominator uses unrounded weights.
+Apply the per-channel V scale divided by 3.5 after normalization and add
+the channel mean. For V=0 the scale is one, the mean and all products are
+zero, and valid rows have positive mass. Small E4M3 probabilities can
+underflow. Extreme BF16 values must still obey the FP32 range contract.
+
+Lane t within a four-lane group has key pairs at 2t and 8+2t in each
+16-key run. Concatenate those pairs directly as a packed word. Arrange
+V's reduction axis in the same order during preparation. This is a common
+permutation of both dot-product inputs. A padded shared transpose permits
+16-byte stores. Q and K are quantized by independent 8- or 16-lane groups
+for D=64 or 128 with 128-bit input loads. Sixteen adjacent channels share
+a statistics block. K means and V statistics use separate blocks of one
+grid in algorithm 4. All four lanes see the same correction factor, so
+their mass sums can be combined once after the last tile. Per-key scales
+are loaded in pairs for complete tiles. A ragged tail uses the masked path.
+
+For each signed stage, K occupies the first N × padded D bytes. V follows
+in 16-bit rows or in disjoint 32-key stripes of D × 32 bytes. Within a
+packed stripe each channel has two 16-byte segments. XOR the segment
+index by bit 2 of the channel. The channel number modulo four selects
+one of four segment pairs. The XOR distinguishes channels four apart,
+so a group of eight rows covers all 32 banks for each matrix load.
+This is a property of the map. No hardware counters were collected.
+
+Prime one group. Before reading a stage, submit the next group into the
+other stage, commit even on the last iteration, wait for at most one
+outstanding group and synchronize the CTA. A second CTA barrier after
+the last read must precede reuse. In development the packed path showed
+one barrier in Ada machine code and repeated calls disagreed despite
+identical scratch. Putting an explicit counted barrier inside that branch
+produced both barriers. All 128 threads participate. The resource test
+checks for this instruction and the repeat test checks bitwise outputs.
+The four-warp tile was retained after probing an eight-warp layout and
+a tighter D=128 register budget that spilled.

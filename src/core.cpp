@@ -14,6 +14,7 @@ struct mw_plan {
     uint64_t stats, packed_v;
     dim3 value_grid;
     int algorithm;
+    unsigned group;
     const void *rotary, *copy;
     int d;
     dim3 query_grid, copy_grid;
@@ -66,6 +67,7 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
     p.rotary=select_rotary(p.d,x->dtype);
     p.algorithm=x->algorithm;
     bool integer=x->algorithm>=MW_INT8;
+    p.group=integer && (p.d==64 || p.d==128) ? p.d/8 : 32;
     if (x->algorithm != MW_DENSE) {
         if (x->lkv > int64_t(INT32_MAX)*16 || x->lq > int64_t(INT32_MAX)*8) return MW_INVALID;
         p.rotary_pack=select_rotary_pack(p.d,x->dtype);
@@ -74,13 +76,13 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
         p.function=select_fp8(int(x->d),x->dtype);
         p.pack=select_pack(int(x->d),x->dtype);
         if(integer) {
-            p.function=select_int8(p.d,x->dtype,x->algorithm==MW_INT8_FP8);
+            p.function=select_int8(p.d,x->dtype,x->algorithm==MW_INT8_FP8,x->lkv%64==0);
             p.pack=select_signed(p.d,x->dtype);
             p.rotary=nullptr;
             p.rotary_pack={};
         }
         p.mean_grid=p.key_grid=p.grid;
-        p.mean_grid.x=unsigned(x->d/8);
+        p.mean_grid.x=unsigned(x->d/(integer ? 16 : 8));
         p.key_grid.x=unsigned((x->lkv+15)/16);
         uint64_t heads=x->b*x->h, width=(x->d+31)/32*32;
         // Each dense input span is <= INT64_MAX and packing uses <= 60% of it.
@@ -198,7 +200,7 @@ mw_status run(const mw_plan *p,const void *q,const void *k,const void *v,void *o
         void *pq=storage ? base : base+p->q;
         qs=base+(storage ? p->pqs : p->qs);
         void *query[]={&g,&q,&work,&pq,&qs,&rot};
-        if(cudaLaunchKernel(pack.query,p->query_grid,dim3(256),query,0,stream)) return MW_LAUNCH;
+        if(cudaLaunchKernel(pack.query,p->query_grid,dim3(8*p->group),query,0,stream)) return MW_LAUNCH;
         q=pq;
         if(!storage) {
             void *pk=base+p->k;
@@ -207,17 +209,19 @@ mw_status run(const mw_plan *p,const void *q,const void *k,const void *v,void *o
             void *key[]={&g,&k,&work,&pk,&ks,&rot};
             auto grid=p->mean_grid;
             if(options) grid.x=1;
-            if(cudaLaunchKernel(pack.mean,grid,dim3(256),mean,0,stream) ||
-               cudaLaunchKernel(pack.key,p->key_grid,dim3(512),key,0,stream)) return MW_LAUNCH;
-            k=pk;
             if(p->algorithm==MW_INT8_FP8) {
                 vs=base+p->stats;
+                void *stats[]={&g,&k,&v,&work,&vs};
+                grid.x*=2;
+                if(cudaLaunchKernel(p->values.stats,grid,dim3(512),stats,0,stream)) return MW_LAUNCH;
+            } else if(cudaLaunchKernel(pack.mean,grid,dim3(p->algorithm>=MW_INT8 ? 512 : 256),mean,0,stream)) return MW_LAUNCH;
+            if(cudaLaunchKernel(pack.key,p->key_grid,dim3(16*p->group),key,0,stream)) return MW_LAUNCH;
+            k=pk;
+            if(p->algorithm==MW_INT8_FP8) {
                 void *pv=base+p->packed_v;
                 int d=p->d;
-                void *stats[]={&g,&v,&vs};
                 void *values[]={&g,&v,&vs,&pv,&d};
-                if(cudaLaunchKernel(p->values.stats,p->mean_grid,dim3(256),stats,0,stream) ||
-                   cudaLaunchKernel(p->values.encode,p->value_grid,dim3(256),values,0,stream)) return MW_LAUNCH;
+                if(cudaLaunchKernel(p->values.encode,p->value_grid,dim3(256),values,0,stream)) return MW_LAUNCH;
                 v=pv;
             }
         }

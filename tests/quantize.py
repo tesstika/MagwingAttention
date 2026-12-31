@@ -53,6 +53,8 @@ def check(d,dt,alg):
         t.testing.assert_close(sv,expected,rtol=0,atol=0)
         blocks=(m+31)//32
         raw=read(b*h*blocks*d*32,t.uint8).view(b,h,blocks,d,32)
+        # Reconstruct natural key order from each lane's two pairs.
+        raw=raw.view(b,h,blocks,d,2,4,2,2).transpose(-3,-2).reshape(b,h,blocks,d,32)
         values=raw.transpose(-1,-2).reshape(b,h,-1,d)
         assert not values[:,:,m:].any()
         assert t.equal(values[:,:,:m],(z/sv).clamp(-448,448).to(t.float8_e4m3fn).view(t.uint8))

@@ -1,4 +1,4 @@
-# MagwingAttention 0.4.0
+# MagwingAttention 0.5.0
 
 An experimental dense attention DLL for Windows x64 and NVIDIA GPUs.
 Only SM 8.9 has been tested on hardware.
@@ -79,10 +79,10 @@ Do not retry an errored launch in place. See [the C test](tests/native.c).
 | 5 | initialization failed |
 | 6 | launch failed |
 
-Four warps update 64 query rows. The block stages 32 keys at a time
-(64 for D=80 on algorithms 1 and 2) in two alternating shared buffers. It never writes a score
+Four warps update 64 query rows. Each block stages 32 or 64 keys at a time
+in two alternating shared buffers. It never writes a score
 matrix to global memory. The base-two online recurrence uses one rounded
-probability fragment for the value product, with FP32 accumulation.
+probability fragment per value instruction and an FP32 running numerator.
 See [derivation and assumptions](DERIVATION_LOG.md). For D=128,
 `-DMW_SMALL_D128=ON` selects a 16-key variant with a smaller register
 budget. The default 32-key variant was faster in local tuning probes.
@@ -102,12 +102,15 @@ only.
 | Algorithm | Scores | Value product | Native targets |
 |---|---|---|---|
 | 3, MW_INT8 | signed INT8, int32 accumulator | FP16/BF16, FP32 accumulator | 80, 86, 89, 120 |
-| 4, MW_INT8_FP8 | signed INT8, int32 accumulator | E4M3, FP32 accumulator | 89, 120 |
+| 4, MW_INT8_FP8 | signed INT8, int32 accumulator | E4M3, FP16 partials and FP32 running sum | 89, 120 |
 
 Both store a valid-key mean, packed Q and centered K, and one FP32
 scale per row of each operand. Algorithm 4 also stores a mean and scale
-per V channel and packed V in groups of 32 keys. Both use a 32-key
-attention tile and pad D=80 to 96 for scores only. Use finite inputs
+per V channel and packed V in groups of 32 keys. For key lengths divisible by
+64, D=64 uses 64-key tiles on both paths, as does D=128 on algorithm 4.
+Other signed paths use 32-key tiles. D=80 pads to 96 for scores only.
+Algorithm 4 resets the FP16 accumulator after each 32-key partial. Its
+packed value layout and probability scale have changed since 0.4. Use finite inputs
 with representable FP32 intermediate values. Prewarm the plan and use
 the exact byte count from plan creation with a 256-byte-aligned CUDA
 allocation per concurrent invocation. The Torch bridge obtains this
@@ -116,6 +119,8 @@ scratch from the current stream's allocator. The core only enqueues work.
 ```powershell
 python -B tests\quantize.py
 python -B tests\int8_math.py
+python -B tests\staging.py
+python -B benchmarks\stages.py
 python -B tests\grid.py int8.jsonl --int8
 python -B tests\grid.py mixed.jsonl --int8-fp8
 python -B benchmarks\int8.py > pairs-int8.jsonl

@@ -4,12 +4,12 @@ import magwing_attn as mw
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 
-def inputs(d=64,n=65,dt=t.float16):
-    return tuple(t.randn(2,z,8,d,dtype=dt,device="cuda").transpose(1,2) for z in (n,77,77))
+def inputs(d=64,n=65,dt=t.float16,m=77):
+    return tuple(t.randn(2,z,8,d,dtype=dt,device="cuda").transpose(1,2) for z in (n,m,m))
 
 
-def streams(dt,d,algorithm):
-    a,b = inputs(d,65,dt),inputs(d,65,dt)
+def streams(dt,d,algorithm,m=77):
+    a,b = inputs(d,65,dt,m),inputs(d,65,dt,m)
     main = t.cuda.current_stream()
     s,u = t.cuda.Stream(),t.cuda.Stream()
     ready = main.record_event()
@@ -77,6 +77,8 @@ def main():
             for d in mw.widths:
                 for alg in (1,2,3,4):
                     streams(dt,d,alg)
+                    if d in (64,128) and alg in (3,4):
+                        streams(dt,d,alg,128)
         for a,kws,why in [(inputs(40),{},"width"), (args,{"algorithm":5},"algorithm"),
                           (args,dict(attn_mask=t.ones(65,77,device="cuda",dtype=t.bool)),"mask"),
                           (args,dict(is_causal=True),"causal"),

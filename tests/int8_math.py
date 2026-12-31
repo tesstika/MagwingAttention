@@ -28,16 +28,20 @@ def reference(q,k,v,alg):
     peak=t.full_like(qa,-t.inf)
     mass=t.zeros_like(qa)
     num=t.zeros_like(a)
-    for x,y in zip(score.split(32,-1),v.split(32,-2)):
+    tile=64 if (q.size(-1)==64 or (q.size(-1)==128 and alg==4)) and k.size(2)%64==0 else 32
+    for x,y in zip(score.split(tile,-1),v.split(tile,-2)):
         new=t.maximum(peak,x.amax(-1,True))
         gain=t.exp2(peak-new)
         peak=new
         weight=t.exp2(x-peak)
         mass=mass*gain+weight.sum(-1,True)
-        rounded=e4(weight*448) if alg==4 else weight.to(dt).float()
-        num=num*gain+rounded @ y
+        rounded=e4(weight*3.5) if alg==4 else weight.to(dt).float()
+        num=num*gain
+        for w,z in zip(rounded.split(32,-1),y.split(32,-2)):
+            partial=w @ z
+            num+=partial.half().float() if alg==4 else partial
     z=num/mass
-    return (z*(scale/448)+mean if alg==4 else z).to(dt)
+    return (z*(scale/3.5)+mean if alg==4 else z).to(dt)
 
 
 @t.inference_mode()
@@ -53,13 +57,19 @@ def main():
             v=t.cat([v,-v,v[:,:,:1]*0],2)+1
             q[:,:,:1]=0
             v[...,0]=1
-            for alg in (3,4):
-                z=mw.op(q,k,v,d**-.5,alg)
-                target=reference(q,k,v,alg)
-                err=(target.float()-z.float()).abs()
-                print(d,dt,alg,err.max().item(),err.mean().item(),flush=True)
-                assert t.isfinite(z).all() and (z[...,0]==1).all()
-                assert err.mean()<2e-5 and err.max()<=2*t.finfo(dt).eps
+            for n in (75,64):
+                # Preserve pairs in the full-tile case as well.
+                idx=t.arange(32,device="cuda")
+                rows=t.cat([idx,idx+37]) if n==64 else t.arange(n,device="cuda")
+                keys=k.index_select(2,rows)
+                values=v.index_select(2,rows)
+                for alg in (3,4):
+                    z=mw.op(q,keys,values,d**-.5,alg)
+                    target=reference(q,keys,values,alg)
+                    err=(target.float()-z.float()).abs()
+                    print(d,dt,n,alg,err.max().item(),err.mean().item(),flush=True)
+                    assert t.isfinite(z).all() and (z[...,0]==1).all()
+                    assert err.mean()<2e-5 and err.max()<=2*t.finfo(dt).eps
 
 
 if __name__=="__main__":
