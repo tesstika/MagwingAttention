@@ -8,3 +8,6 @@ EXPORTS
     mw_prepare_kv_v1 @6
     mw_run_prepacked_v1 @7
     mw_run_rotary_v1 @8
+    magwing_attn_block_sparse_create @9
+    magwing_attn_block_sparse_forward @10
+    magwing_attn_block_sparse_destroy @11

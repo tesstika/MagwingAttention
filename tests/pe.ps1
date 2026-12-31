@@ -8,7 +8,7 @@ $Imports = @($Output | ForEach-Object {
 $Exports = @($Output | ForEach-Object {
     if ($_ -match '^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(\S+)') { $Matches[1] }
 })
-$Expected = @('mw_abi_version','mw_create_plan_v1','mw_destroy_plan_v1','mw_run_v1','mw_kv_sizes_v1','mw_prepare_kv_v1','mw_run_prepacked_v1','mw_run_rotary_v1')
+$Expected = @('mw_abi_version','mw_create_plan_v1','mw_destroy_plan_v1','mw_run_v1','mw_kv_sizes_v1','mw_prepare_kv_v1','mw_run_prepacked_v1','mw_run_rotary_v1','magwing_attn_block_sparse_create','magwing_attn_block_sparse_forward','magwing_attn_block_sparse_destroy')
 if (Compare-Object -CaseSensitive $Expected $Exports) { throw "Unexpected exports $Exports" }
 for ($Index=0; $Index -lt $Expected.Count; ++$Index) {
     $Ordinal = $Index + 1

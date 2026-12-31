@@ -1,4 +1,4 @@
-# MagwingAttention 0.5.1
+# MagwingAttention 0.6.0
 
 An experimental dense attention DLL for Windows x64 and NVIDIA GPUs.
 Only SM 8.9 has been tested on hardware.
@@ -6,6 +6,62 @@ It computes non-causal forward inference with FP16 or BF16 input and output,
 FP32 softmax statistics and FP32 accumulators. The core has no Torch or Python
 dependency. Use stock attention as the baseline. This release makes no speed
 or model-quality claim.
+
+## Additive block-sparse prototype
+
+Include [magwing_sparse.h](include/magwing_sparse.h). The original 240-byte
+descriptor, version and eight export ordinals remain unchanged. The separate
+320-byte sparse descriptor accepts host int32 CSR metadata. Logical blocks
+are 64 query rows by 64 KV rows, executed as two 64-by-32 physical tiles.
+Flatten CSR rows in B,H,query-block order, or set broadcast=1 to share one
+query-block CSR across all batches and heads. Each row must contain strictly
+ascending or strictly descending unique KV block indices. Partial boundary
+blocks are masked. Supported widths are 64,80,128,160 with FP16 or BF16.
+
+Create plans outside capture. Creation validates and copies CSR to owned device
+storage; schedule=1 additionally copies a deterministic worklist ordered by
+descending row block count. schedule=0 uses the static flattened grid. The
+forward call performs no allocation, host synchronization or counter update,
+and writes contiguous FP32 LSE in B,H,Lq order. Empty rows write exact zero O
+and **negative infinity** LSE. Retain all tensors through stream completion
+and plans through graph destruction; destroy on the original device after
+joining consumers. No CSR or schedule memory can change during plan lifetime.
+
+The stable Torch operator returns `(output, lse)`:
+
+```python
+output, lse = mw.block_sparse_forward(q, k, v, row_ptr, col_idx,
+                                     q.size(-1)**-0.5, True, False)
+```
+
+CSR tensors must be contiguous **CPU int32** vectors. The bridge caches plans
+by descriptor and CSR contents; prewarm the exact operator before capture.
+Cache lookup and result allocation are host costs outside native kernel timing.
+CUDA Graph replay uses the mask captured by that plan. Changing CPU CSR values
+requires resolving a new plan and recapturing the graph.
+Call `mw.close()` after graph destruction and stream completion to release plans.
+This is explicit masked attention: applying it to a model requires that model's
+actual mask. Arbitrarily dropping blocks changes model semantics.
+
+## Lazy-rescaling experiment
+
+`-DMW_LAZY_TAU=-1` is the default and preserves standard online rescaling.
+Separate research builds accept thresholds 0,2,4,8 in base-two logit units.
+`-DMW_LAZY_WARP=ON` uses a full-warp vote for each MMA row-state slice
+(eight row groups, two slices per warp); OFF uses four-lane row groups.
+These are build-time research controls, not new meanings for frozen v1 flags.
+Reference peak remains unchanged until a threshold crossing, while numerator
+and denominator retain the same exponent. First tiles always establish a finite
+reference. Positive thresholds change probability rounding and must pass their
+own quality gate; mathematical equivalence does not imply bitwise equivalence.
+M4 uses probability scale `3.5 / 2**tau`, compensated in the FP32 epilogue,
+so 32-product FP16 partials retain the original absolute bound of 50,176.
+Lazy rescaling is not enabled in the release build by default.
+
+`tests/phase06.py` contains masked FP32 reference checks, graph tests, torture
+patterns and interleaved timing. It accepts a mode and `--output` JSONL path.
+`tests/build06.ps1` records the tested machine's explicit toolchain locations;
+the generic CMake build below remains the portable build entry point.
 
 ## Build
 

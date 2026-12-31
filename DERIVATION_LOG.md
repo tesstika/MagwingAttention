@@ -359,3 +359,25 @@ The relevant NVIDIA PTX ISA sections are
 [asynchronous copies](https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-cp-async),
 [CTA barriers](https://docs.nvidia.com/cuda/parallel-thread-execution/#parallel-synchronization-and-communication-instructions-bar)
 and [warp shuffles](https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-shfl-sync).
+# v0.6 clean-room sparse and deferred reference extension
+
+For scores x in base-two units, keep R=sum(exp2(x-m_ref)*V) and
+Z=sum(exp2(x-m_ref)). A threshold-delayed update leaves m_ref fixed while
+the tile maximum is at most m_ref+tau. If a commit is necessary, multiply
+both R and Z by exp2(m_ref-m_new) before changing m_ref. The ratio R/Z is
+unchanged. Output is R/Z and natural-log LSE is m_ref*ln(2)+ln(Z).
+The largest score seen need not be stored separately: while deferred, the
+old maximum is already within the threshold; a new tile can only trigger
+a crossing if its own maximum crosses it. Initial negative-infinite reference
+always commits on the first finite tile. Finite logits are the input contract.
+
+Logical sparse blocks are 64x64. An immutable CSR list selects two physical
+32-key tiles for each selected block, without changing query-row ownership,
+warp reductions or per-tile MMA arithmetic. Unselected blocks are never read.
+An empty CSR row executes no staging or score loop, and zero-initialized R,Z
+produce exact zero output with explicitly negative-infinite LSE. A partial
+final physical tile zero-fills staged input and masks invalid scores before
+the exponentiation. CPU validation accepts unique monotone columns only.
+The cost schedule is an immutable permutation of complete CTAs, sorted by
+selected logical block count, with deterministic flattened-index tie breaking.
+It uses no mutable counter and cannot carry state between graph replays.

@@ -2,6 +2,8 @@
 #include "magwing_e4m3.h"
 #include <cmath>
 #include <cstdlib>
+#include "magwing_sparse.h"
+#include <algorithm>
 
 struct mw_plan {
     Geometry geometry;
@@ -308,6 +310,112 @@ mw_status __cdecl mw_run_rotary_v1(const mw_plan *p,const void *q,const void *k,
 
 mw_status __cdecl mw_destroy_plan_v1(mw_plan *p) {
     if (!p) return MW_INVALID;
+    std::free(p);
+    return MW_OK;
+}
+
+struct mw_sparse_plan {
+    mw_plan *base;
+    void *metadata;
+    Geometry geometry;
+    const void *kernel;
+    unsigned work_items;
+};
+
+mw_status __cdecl magwing_attn_block_sparse_create(const mw_sparse_desc_v1 *x,mw_sparse_plan **out) {
+    if(!out) return MW_INVALID;
+    *out=nullptr;
+    if(!x || uintptr_t(x)%8) return MW_INVALID;
+    if(x->size_bytes!=sizeof(*x) || x->version!=1) return MW_BAD_ABI;
+    if(x->broadcast>1 || x->schedule>1 || x->dense.algorithm!=MW_DENSE) return MW_INVALID;
+    for(auto r:x->reserved) if(r) return MW_INVALID;
+    mw_plan *base=nullptr;
+    uint64_t bytes=0;
+    auto status=mw_create_plan_v1(&x->dense,&base,&bytes);
+    if(status) return status;
+    auto fail=[&](mw_status s) { mw_destroy_plan_v1(base); return s; };
+    const auto &d=x->dense;
+    auto kernel=select_sparse(int(d.d),d.dtype);
+    if(!kernel) return fail(MW_UNSUPPORTED);
+    int64_t nq=(d.lq+63)/64, nk=(d.lkv+63)/64, total=nq*d.b*d.h;
+    int64_t rows=x->broadcast ? nq : total;
+    if(total>INT32_MAX || nk>INT32_MAX || x->row_count!=rows || x->nnz<0 || x->nnz>INT32_MAX ||
+       !x->row_ptr || uintptr_t(x->row_ptr)%4 || (x->nnz && (!x->col_idx || uintptr_t(x->col_idx)%4))) return fail(MW_INVALID);
+    if(x->row_ptr[0]!=0 || x->row_ptr[rows]!=x->nnz) return fail(MW_INVALID);
+    for(int64_t r=0;r<rows;++r) {
+        int lo=x->row_ptr[r],hi=x->row_ptr[r+1];
+        if(lo<0 || hi<lo || hi>x->nnz) return fail(MW_INVALID);
+        int order=0;
+        for(int i=lo;i<hi;++i) {
+            int c=x->col_idx[i];
+            if(c<0 || c>=nk) return fail(MW_INVALID);
+            if(i>lo) {
+                int dir=c>x->col_idx[i-1] ? 1 : c<x->col_idx[i-1] ? -1 : 0;
+                if(!dir || (order && order!=dir)) return fail(MW_INVALID);
+                order=dir;
+            }
+        }
+    }
+    cudaStreamCaptureStatus capture;
+    if(cudaStreamIsCapturing(nullptr,&capture) || capture!=cudaStreamCaptureStatusNone) return fail(MW_INVALID);
+    auto p=static_cast<mw_sparse_plan *>(std::calloc(1,sizeof(mw_sparse_plan)));
+    if(!p) return fail(MW_INIT);
+    uint64_t words=rows+1+x->nnz+(x->schedule ? total : 0);
+    if(cudaMalloc(&p->metadata,words*4)) { std::free(p); return fail(MW_INIT); }
+    auto release=[&]() { cudaFree(p->metadata); std::free(p); return fail(MW_INIT); };
+    auto ptr=static_cast<int32_t *>(p->metadata);
+    p->geometry=base->geometry;
+    p->geometry.row_ptr=ptr;
+    p->geometry.col_idx=ptr+rows+1;
+    p->geometry.qblocks=int(nq);
+    p->geometry.heads=int(d.h);
+    p->geometry.broadcast=x->broadcast!=0;
+    if(cudaMemcpy(ptr,x->row_ptr,(rows+1)*4,cudaMemcpyHostToDevice) ||
+       (x->nnz && cudaMemcpy(ptr+rows+1,x->col_idx,x->nnz*4,cudaMemcpyHostToDevice))) return release();
+    if(x->schedule) {
+        auto order=static_cast<int32_t *>(std::malloc(total*4));
+        if(!order) return release();
+        for(int i=0;i<total;++i) order[i]=i;
+        // Tie-break by work index: deterministic without stable_sort allocation.
+        auto cost=[&](int i) { int r=x->broadcast ? i%int(nq) : i; return x->row_ptr[r+1]-x->row_ptr[r]; };
+        std::sort(order,order+total,[&](int a,int b) { int ca=cost(a),cb=cost(b); return ca==cb ? a<b : ca>cb; });
+        auto target=ptr+rows+1+x->nnz;
+        auto error=cudaMemcpy(target,order,total*4,cudaMemcpyHostToDevice);
+        std::free(order);
+        if(error) return release();
+        p->geometry.schedule=target;
+    }
+    p->base=base;
+    p->kernel=kernel;
+    p->work_items=unsigned(total);
+    *out=p;
+    return MW_OK;
+}
+
+mw_status __cdecl magwing_attn_block_sparse_forward(const mw_sparse_plan *p,const void *q,const void *k,
+    const void *v,void *out,float *lse,mw_stream_t stream) {
+    if(!p) return MW_INVALID;
+    Span o{out,p->base->span[3]}, l{lse,uint64_t(p->work_items/p->geometry.qblocks)*p->geometry.nq*4};
+    if(!o.valid(16) || !l.valid(4) || o.overlaps(l)) return MW_INVALID;
+    const void *inputs[]={q,k,v};
+    for(int i=0;i<3;++i) {
+        Span s{inputs[i],p->base->span[i]};
+        if(!s.valid(16) || o.overlaps(s) || l.overlaps(s)) return MW_INVALID;
+    }
+    auto g=p->geometry;
+    g.lse=lse;
+    const void *qs=nullptr,*ks=nullptr,*vs=nullptr;
+    mw_rotary_v1 rot{};
+    void *args[]={&g,&q,&k,&v,&out,&qs,&ks,&rot,&vs};
+    return cudaLaunchKernel(p->kernel,dim3(p->work_items),dim3(128),args,0,stream)==cudaSuccess ? MW_OK : MW_LAUNCH;
+}
+
+mw_status __cdecl magwing_attn_block_sparse_destroy(mw_sparse_plan *p) {
+    if(!p) return MW_INVALID;
+    int device=-1;
+    if(cudaGetDevice(&device) || device!=p->base->device) return MW_INVALID;
+    if(cudaFree(p->metadata)) return MW_INIT;
+    mw_destroy_plan_v1(p->base);
     std::free(p);
     return MW_OK;
 }

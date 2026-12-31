@@ -192,6 +192,14 @@ sdpa_prepacked = torch.ops.magwing_attn.sdpa_prepacked.default
 rotary = torch.ops.magwing_attn.rotary.default
 
 
+@torch.library.register_fake("magwing_attn::block_sparse_forward")
+def fake_sparse(q, k, v, row_ptr, col_idx, scale, broadcast, scheduled):
+    return q.new_empty(q.shape), q.new_empty(q.shape[:3], dtype=torch.float32)
+
+
+block_sparse_forward = torch.ops.magwing_attn.block_sparse_forward.default
+
+
 class StaticKV:
     """Hold the format with its bytes. Order producer/consumer streams externally."""
 

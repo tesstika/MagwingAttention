@@ -8,10 +8,13 @@
 #include <torch/csrc/stable/tensor.h>
 #include <torch/csrc/stable/ops.h>
 #include "magwing_ops.h"
+#include "magwing_sparse.h"
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <string>
+#include <tuple>
 
 namespace {
 using torch::stable::Tensor;
@@ -33,6 +36,11 @@ decltype(&mw_kv_sizes_v1) sizes;
 decltype(&mw_prepare_kv_v1) pack_kv;
 decltype(&mw_run_prepacked_v1) run_kv;
 decltype(&mw_run_rotary_v1) run_rotary;
+decltype(&magwing_attn_block_sparse_create) sparse_create;
+decltype(&magwing_attn_block_sparse_forward) sparse_run;
+decltype(&magwing_attn_block_sparse_destroy) sparse_destroy;
+struct SparseEntry { mw_sparse_plan *plan; int device; };
+std::map<std::string,SparseEntry> sparse_plans;
 
 void check(bool valid, const char *why) {
     if (!valid) throw std::runtime_error(why);
@@ -58,6 +66,9 @@ PyObject *bind_core(PyObject *, PyObject *path) {
     pack_kv=reinterpret_cast<decltype(pack_kv)>(GetProcAddress(dll,"mw_prepare_kv_v1"));
     run_kv=reinterpret_cast<decltype(run_kv)>(GetProcAddress(dll,"mw_run_prepacked_v1"));
     run_rotary=reinterpret_cast<decltype(run_rotary)>(GetProcAddress(dll,"mw_run_rotary_v1"));
+    sparse_create=reinterpret_cast<decltype(sparse_create)>(GetProcAddress(dll,"magwing_attn_block_sparse_create"));
+    sparse_run=reinterpret_cast<decltype(sparse_run)>(GetProcAddress(dll,"magwing_attn_block_sparse_forward"));
+    sparse_destroy=reinterpret_cast<decltype(sparse_destroy)>(GetProcAddress(dll,"magwing_attn_block_sparse_destroy"));
     if (!sizes || !pack_kv || !run_kv || !run_rotary || !version || version()!=65536 || !create_plan || !destroy_plan || !run_plan) {
         run_plan = nullptr;
         FreeLibrary(dll);
@@ -150,6 +161,51 @@ Tensor execute(const Tensor &q,const Tensor &k,const Tensor &v,const mw_desc_v1 
 
 Tensor sdpa(Tensor q,Tensor k,Tensor v,double scale,int64_t algorithm) {
     return execute(q,k,v,descriptor(q,k,v,scale,algorithm),nullptr);
+}
+
+std::tuple<Tensor,Tensor> block_sparse(Tensor q,Tensor k,Tensor v,Tensor rows,Tensor cols,
+                                      double scale,bool broadcast,bool scheduled) {
+    check(sparse_create && sparse_run && sparse_destroy,"core has no sparse extension");
+    auto x=descriptor(q,k,v,scale,MW_DENSE);
+    auto host_int=[](const Tensor &a) {
+        check(!a.is_cuda() && a.scalar_type()==ScalarType::Int && a.dim()==1 &&
+              a.is_contiguous() && !a.is_neg() && a.has_storage(),"CSR must be contiguous CPU int32");
+        int64_t bytes=0;
+        STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_get_storage_size(a.get(),&bytes));
+        check(bytes/4-a.storage_offset()>=a.numel(),"short CSR storage");
+    };
+    host_int(rows); host_int(cols);
+    int64_t count=(x.lq+63)/64*(broadcast ? 1 : x.b*x.h);
+    check(rows.numel()==count+1 && cols.numel()<=INT32_MAX,"CSR extent");
+    std::string key(reinterpret_cast<const char *>(&x),sizeof(x));
+    key.push_back(char(broadcast)); key.push_back(char(scheduled));
+    key.append(static_cast<const char *>(rows.const_data_ptr()),rows.numel()*4);
+    if(cols.numel()) key.append(static_cast<const char *>(cols.const_data_ptr()),cols.numel()*4);
+    accel::DeviceGuard guard(x.device);
+    auto stream=current(x.device);
+    mw_sparse_plan *plan=nullptr;
+    {
+        std::lock_guard lock(gate);
+        auto it=sparse_plans.find(key);
+        if(it!=sparse_plans.end()) plan=it->second.plan;
+        else {
+            cudaStreamCaptureStatus state;
+            check(!cudaStreamIsCapturing(stream,&state) && state==cudaStreamCaptureStatusNone,"prewarm sparse before capture");
+            mw_sparse_desc_v1 d{};
+            d.size_bytes=sizeof d; d.version=1; d.broadcast=broadcast; d.schedule=scheduled;
+            d.dense=x; d.row_count=count; d.nnz=cols.numel();
+            d.row_ptr=static_cast<const int32_t *>(rows.const_data_ptr());
+            d.col_idx=static_cast<const int32_t *>(cols.const_data_ptr());
+            check(!sparse_create(&d,&plan),"sparse plan validation or initialization failed");
+            try { sparse_plans.emplace(std::move(key),SparseEntry{plan,x.device}); }
+            catch(...) { sparse_destroy(plan); throw; }
+        }
+    }
+    auto out=torch::stable::new_empty(q,q.sizes());
+    auto lse=torch::stable::new_empty(q,{x.b,x.h,x.lq},ScalarType::Float);
+    check(!sparse_run(plan,q.const_data_ptr(),k.const_data_ptr(),v.const_data_ptr(),out.mutable_data_ptr(),
+                     static_cast<float *>(lse.mutable_data_ptr()),stream),"sparse enqueue failed");
+    return {out,lse};
 }
 
 void contiguous(const Tensor &t,int device,ScalarType dtype,int64_t item) {
@@ -252,6 +308,12 @@ PyObject *prepare(PyObject *, PyObject *data) {
 PyObject *clear(PyObject *, PyObject *) {
     try {
         std::lock_guard lock(gate);
+        while(!sparse_plans.empty()) {
+            auto it=sparse_plans.begin();
+            accel::DeviceGuard guard(it->second.device);
+            check(!sparse_destroy(it->second.plan),"sparse destroy failed");
+            sparse_plans.erase(it);
+        }
         while (!plans.empty()) {
             auto it = plans.begin();
             accel::DeviceGuard guard(it->first.device);
@@ -275,12 +337,14 @@ PyModuleDef module = {PyModuleDef_HEAD_INIT,"_magwing_attn_torch",nullptr,-1,met
 } // namespace
 
 STABLE_TORCH_LIBRARY(magwing_attn,m) {
+    m.def("block_sparse_forward(Tensor q, Tensor k, Tensor v, Tensor row_ptr, Tensor col_idx, float scale, bool broadcast, bool scheduled) -> (Tensor, Tensor)");
     m.def("prepare_kv(Tensor k, Tensor v, int algorithm) -> Tensor");
     m.def("sdpa_prepacked(Tensor q, Tensor data, int length, float scale, int algorithm) -> Tensor");
     m.def("rotary(Tensor q, Tensor k, Tensor v, Tensor cos_q, Tensor sin_q, Tensor cos_k, Tensor sin_k, Tensor gamma_q, Tensor gamma_k, float eps, int pairing, float scale, int algorithm) -> Tensor");
     m.def("sdpa(Tensor q, Tensor k, Tensor v, float scale, int algorithm) -> Tensor");
 }
 STABLE_TORCH_LIBRARY_IMPL(magwing_attn,CUDA,m) {
+    m.impl("block_sparse_forward",TORCH_BOX(&block_sparse));
     m.impl("prepare_kv",TORCH_BOX(&prepare_kv));
     m.impl("sdpa_prepacked",TORCH_BOX(&prepacked));
     m.impl("rotary",TORCH_BOX(&rotary));

@@ -4,6 +4,18 @@
 #include <type_traits>
 #include <math_constants.h>
 #include <cuda_bf16.h>
+#ifndef MW_LAZY_TAU
+#define MW_LAZY_TAU -1
+#endif
+#ifndef MW_LAZY_WARP
+#define MW_LAZY_WARP 1
+#endif
+// Bound packed-P and its FP16 partial sums at the original 3.5 maximum.
+#if MW_LAZY_TAU > 0
+constexpr float probability_scale = 3.5f / float(1 << MW_LAZY_TAU);
+#else
+constexpr float probability_scale = 3.5f;
+#endif
 
 namespace {
 using U = unsigned;
@@ -27,9 +39,9 @@ __device__ __forceinline__ U probability(const Quad &a,const Quad &b,int row) {
     unsigned short x=0,y=0;
 #if __CUDA_ARCH__ >= 890
     asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(x)
-        : "f"(3.5f*a.x[2*row+1]), "f"(3.5f*a.x[2*row]));
+        : "f"(probability_scale*a.x[2*row+1]), "f"(probability_scale*a.x[2*row]));
     asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(y)
-        : "f"(3.5f*b.x[2*row+1]), "f"(3.5f*b.x[2*row]));
+        : "f"(probability_scale*b.x[2*row+1]), "f"(probability_scale*b.x[2*row]));
 #endif
     return U(x)|(U(y)<<16);
 }
@@ -180,10 +192,10 @@ constexpr bool wide_budget=false;
 #endif
 // One warp updates 16 rows. Four adjacent lanes share two softmax states.
 #ifdef MW_SMALL_D128
-template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, bool Full=false, int N = Signed ? 32 : D == 128 && !FP8 ? 16 : (D == 80 ? 64 : 32)>
+template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, bool Full=false, int N = Signed ? 32 : D == 128 && !FP8 ? 16 : (D == 80 ? 64 : 32), bool Sparse=false>
 __global__ void __launch_bounds__(128, Signed && (!Full || !PackedV || D==64) && D<=128 && !wide_budget ? 3 : (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 || (D == 128 && !FP8) ? 4 : 3))
 #else
-template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, bool Full=false, int N = Signed ? 32 : D == 80 ? 64 : 32>
+template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, bool Full=false, int N = Signed ? 32 : D == 80 ? 64 : 32, bool Sparse=false>
 __global__ void __launch_bounds__(128, Signed && (!Full || !PackedV || D==64) && D<=128 && !wide_budget ? 3 : (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 ? 4 : 3))
 #endif
 dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, const float *ks, mw_rotary_v1 rot,const float2 *vs) {
@@ -192,15 +204,22 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
     constexpr bool Inline=Full && (D==64 || PackedV);
     __shared__ __align__(128) uint4 stages[2][count+(PackedV ? N*(D/16) : N*(D/8))];
     const int lane = threadIdx.x % 32, r = lane/4, t = lane%4;
-    const int64_t row = 64LL*blockIdx.x + 16*(threadIdx.x/32) + r;
+    int qb=blockIdx.x, hi=blockIdx.y, bi=blockIdx.z;
+    if constexpr(Sparse) {
+        int work=g.schedule ? g.schedule[blockIdx.x] : int(blockIdx.x);
+        qb=work%g.qblocks;
+        hi=(work/g.qblocks)%g.heads;
+        bi=work/g.qblocks/g.heads;
+    }
+    const int64_t row = 64LL*qb + 16*(threadIdx.x/32) + r;
     int64_t origin[4];
     int step[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        origin[i] = (blockIdx.z*g.step[i][0]+blockIdx.y*g.step[i][1])/2;
+        origin[i] = (bi*g.step[i][0]+hi*g.step[i][1])/2;
         step[i] = g.step[i][2]/2;
     }
-    [[maybe_unused]] int64_t head=int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
+    [[maybe_unused]] int64_t head=int64_t(bi)*(Sparse ? g.heads : gridDim.y)+hi;
     if constexpr (FP8) {
         if constexpr(!Inline) {
             origin[0]=head*g.nq*(W/2);
@@ -282,13 +301,28 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
             else if(row+8*a<g.nq) row_scale[a]*=qs[head*g.nq+row+8*a];
         ks += head*(Signed ? g.nk : (g.nk+15)/16);
     }
-    load_stage<PackedV,D,N,W>(stages[0], k, v, step[1], step[2], Full ? N : g.nk);
+    int first=0;
+    int64_t tiles=(g.nk+N-1)/N;
+    if constexpr(Sparse) {
+        int id=(g.broadcast ? 0 : int(head))*g.qblocks+qb;
+        first=g.row_ptr[id];
+        tiles=(g.row_ptr[id+1]-first)*(64/N);
+    }
+    auto key_start=[&](int64_t i)->int64_t {
+        if constexpr(Sparse) return int64_t(g.col_idx[first+i/(64/N)])*64+(i%(64/N))*N;
+        else return int64_t(i)*N;
+    };
+    if(tiles) {
+        int64_t begin=key_start(0);
+        load_stage<PackedV,D,N,W>(stages[0], k+begin*step[1], v+begin*step[2], step[1], step[2], Full ? N : g.nk-begin);
+    }
     asm volatile("cp.async.commit_group;" ::: "memory");
     int current = 0;
     // Defer the four-lane sum until the final normalization. All lanes
     // in the group apply the same gain at each step.
     [[maybe_unused]] float partial_mass[2]={};
-    for (int64_t start = 0; start < g.nk; start += N, current ^= 1) {
+    for (int64_t tile=0; tile<tiles; ++tile, current ^= 1) {
+        int64_t start=key_start(tile);
         [[maybe_unused]] float2 scales[N/8];
         if constexpr(Full) {
             #pragma unroll
@@ -300,11 +334,16 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
         if constexpr(Full && PackedV) {
             asm volatile("cp.async.wait_group 0; bar.sync 1, 128;" ::: "memory");
         }
-        if (start+N < g.nk) {
-            k += N*step[1];
-            if constexpr(PackedV) v+=N*(D/4);
-            else v+=N*step[2];
-            load_stage<PackedV,D,N,W>(stages[current^1], k, v, step[1], step[2], Full ? N : g.nk-start-N);
+        if (tile+1 < tiles) {
+            if constexpr(Sparse) {
+                int64_t next=key_start(tile+1);
+                load_stage<PackedV,D,N,W>(stages[current^1], k+next*step[1], v+next*step[2], step[1], step[2], g.nk-next);
+            } else {
+                k += N*step[1];
+                if constexpr(PackedV) v+=N*(D/4);
+                else v+=N*step[2];
+                load_stage<PackedV,D,N,W>(stages[current^1], k, v, step[1], step[2], Full ? N : g.nk-start-N);
+            }
         }
         if constexpr(Full && PackedV) asm volatile("cp.async.commit_group;" ::: "memory");
         else {
@@ -368,7 +407,19 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
             }
             if constexpr(Signed) top=fmaxf(top,other);
             top = reduce4(top,true);
-            float gain = power2(peak[a]-top);
+            bool commit=true;
+#if MW_LAZY_TAU >= 0
+            // First finite tile must establish a reference. Row groups share
+            // four lanes; every lane reaches this vote, including tail rows.
+            bool defer=isfinite(peak[a]) && top-peak[a]<=float(MW_LAZY_TAU);
+#if MW_LAZY_WARP
+            commit=!__all_sync(0xffffffff,defer);
+#else
+            commit=!defer;
+#endif
+            if(!commit) top=peak[a];
+#endif
+            float gain = commit ? power2(peak[a]-top) : 1.f;
             peak[a] = top;
             float total = 0, second = 0;
             #pragma unroll
@@ -387,10 +438,12 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
             if constexpr(Signed) mass[a]=reduce4(partial_mass[a],false);
             if (!isfinite(top) || !isfinite(mass[a]) || mass[a] < 1.f) asm volatile("trap;");
 #endif
-            #pragma unroll
-            for (int j = 0; j < D/8; ++j) {
-                numerator[j].x[2*a] *= gain;
-                numerator[j].x[2*a+1] *= gain;
+            if(commit) {
+                #pragma unroll
+                for (int j = 0; j < D/8; ++j) {
+                    numerator[j].x[2*a] *= gain;
+                    numerator[j].x[2*a+1] *= gain;
+                }
             }
         }
         if constexpr(PackedV) {
@@ -437,15 +490,18 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
         if constexpr(Signed) mass[a]=reduce4(partial_mass[a],false);
         int64_t y = row+8*a;
         if (y < g.nq) {
-            float inv = 1.f/mass[a];
+            float inv = mass[a]>0 ? 1.f/mass[a] : 0.f;
+            if constexpr(Sparse) {
+                if(t==0 && g.lse) g.lse[head*g.nq+y]=mass[a]>0 ? peak[a]*0.6931471805599453f+logf(mass[a]) : -CUDART_INF_F;
+            }
             #pragma unroll
             for (int i = 0; i < D/8; ++i) {
                 float *u = &numerator[i].x[2*a];
                 float x=u[0]*inv,z=u[1]*inv;
                 if constexpr(PackedV) {
                     float2 l=vs[8*i+2*t],h=vs[8*i+2*t+1];
-                    x=fmaf(x,l.y/3.5f,l.x);
-                    z=fmaf(z,h.y/3.5f,h.x);
+                    x=fmaf(x,l.y/probability_scale,l.x);
+                    z=fmaf(z,h.y/probability_scale,h.x);
                 }
                 o[origin[3]+y*step[3]+4*i+t]=pair(T(x),T(z));
             }
@@ -453,6 +509,12 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
     }
 }
 } // namespace
+
+const void *select_sparse(int width,int dtype) {
+#define PICK(d) case d: return dtype==MW_FP16 ? (const void*)dense<d,__half,false,false,false,false,false,32,true> : (const void*)dense<d,__nv_bfloat16,false,false,false,false,false,32,true>
+    switch(width) { PICK(64); PICK(80); PICK(128); PICK(160); default: return nullptr; }
+#undef PICK
+}
 
 const void *select_kernel(int width, int dtype) {
 #define WIDTH(d) case d: return dtype == MW_FP16 ? reinterpret_cast<const void *>(dense<d,__half>) \

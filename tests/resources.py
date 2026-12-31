@@ -40,7 +40,16 @@ def main():
         mapping(d)
         # PV reduces 16 elements per instruction. Packed QK reduces 32.
         hmma = block.count("HMMA.16816.F32")
-        packed,rotary,signed,pv8,full = [x=="1" for x in re.findall("Lb([01])E",symbol)]
+        flags = [x=="1" for x in re.findall("Lb([01])E",symbol)]
+        packed,rotary,signed,pv8,full = flags[:5]
+        sparse = flags[5] if len(flags)>5 else False
+        if sparse:
+            line = info.split("Function "+symbol+":",1)[1].strip().splitlines()[0]
+            resources = dict(re.findall(r"(\w+):(\d+)",line))
+            assert resources["STACK"] == resources["LOCAL"] == "0", line
+            assert "STG.E" in block, symbol
+            print('sparse',d,dtype,n,line)
+            continue
         alg = 4 if pv8 else 3 if signed else 2 if packed else 1
         if packed:
             mapping(((d+31)//32)*16)

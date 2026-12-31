@@ -9,6 +9,14 @@ static_assert(std::is_same_v<cudaStream_t, mw_stream_t>);
 _Static_assert(_Generic((cudaStream_t)0, mw_stream_t: 1, default: 0), "stream ABI");
 #endif
 #include "magwing_ops.h"
+#include "magwing_sparse.h"
+#ifdef __cplusplus
+static_assert(sizeof(mw_sparse_desc_v1)==320 && alignof(mw_sparse_desc_v1)==8);
+static_assert(offsetof(mw_sparse_desc_v1,dense)==16 && offsetof(mw_sparse_desc_v1,row_ptr)==256);
+#else
+_Static_assert(sizeof(mw_sparse_desc_v1)==320 && _Alignof(mw_sparse_desc_v1)==8,"sparse ABI");
+_Static_assert(offsetof(mw_sparse_desc_v1,dense)==16 && offsetof(mw_sparse_desc_v1,row_ptr)==256,"sparse offsets");
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
