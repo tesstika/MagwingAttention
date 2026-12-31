@@ -1,4 +1,4 @@
-# MagwingAttention 0.6.0
+# MagwingAttention 0.6.1
 
 An experimental dense attention DLL for Windows x64 and NVIDIA GPUs.
 Only SM 8.9 has been tested on hardware.
@@ -227,6 +227,15 @@ and caches plans by the full descriptor including device, scale and strides.
 The kernel call runs in C++ on the active Torch stream. Python handles
 initialization, capability selection and fake tracing. ctypes remains
 available for direct C tests and preallocated benchmarks.
+
+For eager inference followed by a linear projection, the additive
+`torch.ops.magwing_attn.sdpa_blhd(q, k, v, scale, algorithm)` operator
+accepts the same logical BHLD inputs as `sdpa`, including BLHD storage
+views and unequal query and key lengths. It writes contiguous
+`[B, Lq, H, D]` output directly. Use `out.flatten(2)` for the projection.
+Initialize the bridge first and check supported inputs before calling
+this low-level operator. The original `sdpa` output layout, ABI v1
+descriptor, core exports and kernel arithmetic are unchanged.
 
 Build with the intended Python interpreter and installed Torch headers.
 The bridge links python3.dll, torch_cpu.dll and system/CRT dependencies.

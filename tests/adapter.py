@@ -66,6 +66,13 @@ def routing(args):
 
 def main():
     t.manual_seed(7091)
+    for b in (1,2):
+        for m in (1,77,512,4096):
+            q,k,v = (t.randn(b,n,16,128,device="cuda",dtype=t.float16).transpose(1,2) for n in (4096,m,m))
+            for alg in (1,3,4):
+                ref=mw.op(q,k,v,128**-.5,alg)
+                y=t.ops.magwing_attn.sdpa_blhd(q,k,v,128**-.5,alg)
+                assert y.is_contiguous() and t.equal(y,ref.transpose(1,2))
     args = inputs()
     print("triton present", importlib.util.find_spec("triton") is not None)
     for alg in (1,2,3,4):

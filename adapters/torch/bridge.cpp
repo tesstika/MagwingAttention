@@ -143,12 +143,12 @@ mw_desc_v1 descriptor(const Tensor &q,const Tensor &k,const Tensor &v,double sca
     return x;
 }
 
-Tensor execute(const Tensor &q,const Tensor &k,const Tensor &v,const mw_desc_v1 &x,const mw_rotary_v1 *r) {
+Tensor execute(const Tensor &q,const Tensor &k,const Tensor &v,const mw_desc_v1 &x,const mw_rotary_v1 *r,bool blhd=false) {
     accel::DeviceGuard guard(x.device);
     auto stream = current(x.device);
     auto plan = resolve(x,stream);
     check(plan.plan!=nullptr,"unsupported plan");
-    Tensor out = torch::stable::new_empty(q,q.sizes());
+    Tensor out = blhd ? torch::stable::new_empty(q,{x.b,x.lq,x.h,x.d}) : torch::stable::new_empty(q,q.sizes());
     Tensor work = plan.bytes ? torch::stable::new_empty(q,{int64_t(plan.bytes/2)}) : out;
     auto ptr=plan.bytes ? work.mutable_data_ptr() : nullptr;
     auto status=r ? run_rotary(plan.plan,q.const_data_ptr(),k.const_data_ptr(),v.const_data_ptr(),
@@ -161,6 +161,14 @@ Tensor execute(const Tensor &q,const Tensor &k,const Tensor &v,const mw_desc_v1 
 
 Tensor sdpa(Tensor q,Tensor k,Tensor v,double scale,int64_t algorithm) {
     return execute(q,k,v,descriptor(q,k,v,scale,algorithm),nullptr);
+}
+
+// Write the projection layout directly. Logical inputs still have shape [B,H,L,D].
+Tensor sdpa_blhd(Tensor q,Tensor k,Tensor v,double scale,int64_t algorithm) {
+    auto x=descriptor(q,k,v,scale,algorithm);
+    x.stride[3][1]=x.d;
+    x.stride[3][2]=x.h*x.d;
+    return execute(q,k,v,x,nullptr,true);
 }
 
 std::tuple<Tensor,Tensor> block_sparse(Tensor q,Tensor k,Tensor v,Tensor rows,Tensor cols,
@@ -341,6 +349,7 @@ STABLE_TORCH_LIBRARY(magwing_attn,m) {
     m.def("prepare_kv(Tensor k, Tensor v, int algorithm) -> Tensor");
     m.def("sdpa_prepacked(Tensor q, Tensor data, int length, float scale, int algorithm) -> Tensor");
     m.def("rotary(Tensor q, Tensor k, Tensor v, Tensor cos_q, Tensor sin_q, Tensor cos_k, Tensor sin_k, Tensor gamma_q, Tensor gamma_k, float eps, int pairing, float scale, int algorithm) -> Tensor");
+    m.def("sdpa_blhd(Tensor q, Tensor k, Tensor v, float scale, int algorithm) -> Tensor");
     m.def("sdpa(Tensor q, Tensor k, Tensor v, float scale, int algorithm) -> Tensor");
 }
 STABLE_TORCH_LIBRARY_IMPL(magwing_attn,CUDA,m) {
@@ -348,6 +357,7 @@ STABLE_TORCH_LIBRARY_IMPL(magwing_attn,CUDA,m) {
     m.impl("prepare_kv",TORCH_BOX(&prepare_kv));
     m.impl("sdpa_prepacked",TORCH_BOX(&prepacked));
     m.impl("rotary",TORCH_BOX(&rotary));
+    m.impl("sdpa_blhd",TORCH_BOX(&sdpa_blhd));
     m.impl("sdpa",TORCH_BOX(&sdpa));
 }
 
