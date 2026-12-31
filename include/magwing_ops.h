@@ -2,6 +2,9 @@
 #define MAGWING_OPS_H
 #include "magwing_e4m3.h"
 #define MW_STATUS_UNSUPPORTED MW_UNSUPPORTED
+/* Ordinary attention only. Both variants require plan-sized scratch. */
+#define MW_INT8 INT32_C(3)
+#define MW_INT8_FP8 INT32_C(4)
 #define MW_FP32 INT32_C(3)
 #define MW_INTERLEAVED INT32_C(0)
 #define MW_SPLIT_HALF INT32_C(1)

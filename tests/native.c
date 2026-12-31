@@ -38,7 +38,7 @@ static int exercise(int d, int dtype, cudaStream_t stream) {
     REJECT(abi_major,2,MW_BAD_ABI);
     REJECT(size_bytes,239,MW_BAD_ABI);
     REJECT(abi_minor,1,MW_BAD_ABI);
-    REJECT(algorithm,3,MW_UNSUPPORTED);
+    REJECT(algorithm,5,MW_UNSUPPORTED);
     REJECT(d,40,MW_UNSUPPORTED);
     REJECT(dtype,3,MW_UNSUPPORTED);
     REJECT(flags,1,MW_INVALID);
@@ -88,10 +88,30 @@ static int exercise(int d, int dtype, cudaStream_t stream) {
     CHECK(!cudaStreamSynchronize(stream));
     for (int i=0; i<65*d; ++i) CHECK(cpu[i] == one);
     CHECK(!mw_destroy_plan_v1(plan));
-    x.algorithm=MW_E4M3;
     int major,minor;
     CHECK(!cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,0));
     CHECK(!cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,0));
+    for(int alg=MW_INT8;alg<=MW_INT8_FP8;++alg) {
+        if(alg==MW_INT8_FP8 && major*10+minor<89) {
+            REJECT(algorithm,MW_INT8_FP8,MW_UNSUPPORTED);
+            continue;
+        }
+        x.algorithm=alg;
+        CHECK(!mw_create_plan_v1(&x,&plan,&bytes) && bytes && !(bytes%256));
+        void *tmp;
+        CHECK(!cudaMalloc(&tmp,bytes));
+        CHECK(mw_run_v1(plan,q,q,v,o,tmp,bytes-1,stream)==MW_WORKSPACE);
+        CHECK(mw_run_v1(plan,q,q,v,o,q,bytes,stream)==MW_WORKSPACE);
+        CHECK(mw_run_v1(plan,q,q,v,o,(char*)tmp+1,bytes,stream)==MW_WORKSPACE);
+        mw_kv_layout_v1 unsupported;
+        CHECK(mw_kv_sizes_v1(plan,&unsupported)==MW_UNSUPPORTED);
+        CHECK(!mw_run_v1(plan,q,q,v,o,tmp,bytes,stream));
+        CHECK(!cudaMemcpyAsync(cpu,o,size,cudaMemcpyDeviceToHost,stream));
+        CHECK(!cudaStreamSynchronize(stream));
+        for(int i=0;i<65*d;++i) CHECK(cpu[i]==one);
+        CHECK(!mw_destroy_plan_v1(plan) && !cudaFree(tmp));
+    }
+    x.algorithm=MW_E4M3;
     if(major*10+minor<89) {
         REJECT(algorithm,MW_E4M3,MW_STATUS_UNSUPPORTED);
         CHECK(!cudaFree(q) && !cudaFree(v) && !cudaFree(o));
@@ -147,6 +167,6 @@ int main(void) {
     for (int i=0; i<5; ++i)
         for (int t=1; t<=2; ++t) CHECK(!exercise(widths[i],t,s));
     CHECK(!cudaStreamDestroy(s));
-    puts("native dense and E4M3 capability tests passed");
+    puts("native dense, INT8 and E4M3 capability tests passed");
     return 0;
 }

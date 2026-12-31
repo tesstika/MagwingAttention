@@ -1,4 +1,4 @@
-# MagwingAttention 0.3.0
+# MagwingAttention 0.4.0
 
 An experimental dense attention DLL for Windows x64 and NVIDIA GPUs.
 Only SM 8.9 has been tested on hardware.
@@ -34,7 +34,7 @@ cmake --build build-multi -v
 
 The runtime requires a matching native target. SM 8.0, 8.6 and 12.0
 are compile-only and unverified on hardware. Plans on Ampere reject
-algorithm 2 with MW_UNSUPPORTED before any kernel launch.
+algorithms 2 and 4 with MW_UNSUPPORTED before any kernel launch.
 The tested CUDA 13.5.79 link produced only KERNEL32.dll direct imports.
 CUDA still requires a compatible runtime and driver on the host. Inspect
 each new build and its loaded modules before distribution. No toolkit,
@@ -61,7 +61,7 @@ device and context, stream validity and lifetime. The library checks
 metadata on creation and pointer alignment and overlap on run.
 
 Create plans before capture. Algorithm 1 has zero scratch and requires NULL
-and 0 for workspace and bytes. Algorithm 2 requires caller-owned scratch
+and 0 for workspace and bytes. Algorithms 2–4 require caller-owned scratch
 as described below. Use one immutable plan from multiple streams
 with distinct outputs. The run call enqueues work on the borrowed
 stream. It never waits for completion. Check asynchronous errors at your
@@ -80,7 +80,7 @@ Do not retry an errored launch in place. See [the C test](tests/native.c).
 | 6 | launch failed |
 
 Four warps update 64 query rows. The block stages 32 keys at a time
-(64 for D=80) in two alternating shared buffers. It never writes a score
+(64 for D=80 on algorithms 1 and 2) in two alternating shared buffers. It never writes a score
 matrix to global memory. The base-two online recurrence uses one rounded
 probability fragment for the value product, with FP32 accumulation.
 See [derivation and assumptions](DERIVATION_LOG.md). For D=128,
@@ -89,6 +89,45 @@ budget. The default 32-key variant was faster in local tuning probes.
 Use finite inputs in a range where dot products, scaled logits and
 accumulators remain finite. No training, dropout, bias, causal mask, GQA,
 packed ragged input or FP8 output is implemented in the DLL.
+
+## Experimental INT8 scores
+
+**Research only. Both signed paths failed the unquantized numerical
+gate.** They are explicit opt-ins for ordinary, non-causal inference
+through `mw_run_v1` or `mw.op`. Include [magwing_ops.h](include/magwing_ops.h)
+for the constants. The original C descriptor and export ordinals are
+unchanged. Static K/V and rotary extensions support algorithms 1 and 2
+only.
+
+| Algorithm | Scores | Value product | Native targets |
+|---|---|---|---|
+| 3, MW_INT8 | signed INT8, int32 accumulator | FP16/BF16, FP32 accumulator | 80, 86, 89, 120 |
+| 4, MW_INT8_FP8 | signed INT8, int32 accumulator | E4M3, FP32 accumulator | 89, 120 |
+
+Both store a valid-key mean, packed Q and centered K, and one FP32
+scale per row of each operand. Algorithm 4 also stores a mean and scale
+per V channel and packed V in groups of 32 keys. Both use a 32-key
+attention tile and pad D=80 to 96 for scores only. Use finite inputs
+with representable FP32 intermediate values. Prewarm the plan and use
+the exact byte count from plan creation with a 256-byte-aligned CUDA
+allocation per concurrent invocation. The Torch bridge obtains this
+scratch from the current stream's allocator. The core only enqueues work.
+
+```powershell
+python -B tests\quantize.py
+python -B tests\int8_math.py
+python -B tests\grid.py int8.jsonl --int8
+python -B tests\grid.py mixed.jsonl --int8-fp8
+python -B benchmarks\int8.py > pairs-int8.jsonl
+```
+
+The staged math check isolates the specified rounding operations on
+binary fractions. The full grid independently evaluates original FP32
+attention using the same thresholds as algorithm 2. A nonzero exit
+after the summary indicates failed fixtures. Timings use forced Flash,
+two identical input sets across paths, and ten alternating 20-call bursts
+per arm per slot. Each record includes raw samples and exclusion reasons.
+Algorithm 0 labels the Flash control only in the accuracy records.
 
 ## Experimental E4M3 scores
 
@@ -238,7 +277,7 @@ interval and a gain above the noise rule. Missing cells and lengths below
 ## Additive operations
 
 Include [magwing_ops.h](include/magwing_ops.h). The same descriptor,
-device, stream and ownership rules apply. Both algorithms support static
+device, stream and ownership rules apply. Algorithms 1 and 2 support static
 K/V. Query `mw_kv_sizes_v1` for storage and **run** scratch separately.
 Use independent 256-byte aligned device allocations. Dense run scratch
 is null and zero. `mw_prepare_kv_v1` snapshots K and V into opaque

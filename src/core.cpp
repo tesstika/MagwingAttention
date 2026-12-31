@@ -10,6 +10,10 @@ struct mw_plan {
     dim3 grid;
     int device;
     PackSet pack, rotary_pack;
+    ValuePack values;
+    uint64_t stats, packed_v;
+    dim3 value_grid;
+    int algorithm;
     const void *rotary, *copy;
     int d;
     dim3 query_grid, copy_grid;
@@ -31,7 +35,7 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
     for (auto v : x->reserved) if (v) return MW_INVALID;
     if (x->device < 0 || !std::isfinite(x->scale) || x->b <= 0 || x->h <= 0 ||
         x->lq <= 0 || x->lkv <= 0 || x->d <= 0) return MW_INVALID;
-    if ((x->algorithm != MW_DENSE && x->algorithm != MW_E4M3) || (x->dtype != MW_FP16 && x->dtype != MW_BF16))
+    if ((x->algorithm < MW_DENSE || x->algorithm > MW_INT8_FP8) || (x->dtype != MW_FP16 && x->dtype != MW_BF16))
         return MW_UNSUPPORTED;
     if (x->d > 160) return MW_UNSUPPORTED;
     mw_plan p{};
@@ -60,13 +64,21 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
     p.copy_grid.x=unsigned(blocks>65535 ? 65535 : blocks);
     p.pv=align(p.span[1]);
     p.rotary=select_rotary(p.d,x->dtype);
-    if (x->algorithm == MW_E4M3) {
+    p.algorithm=x->algorithm;
+    bool integer=x->algorithm>=MW_INT8;
+    if (x->algorithm != MW_DENSE) {
         if (x->lkv > int64_t(INT32_MAX)*16 || x->lq > int64_t(INT32_MAX)*8) return MW_INVALID;
         p.rotary_pack=select_rotary_pack(p.d,x->dtype);
         p.query_grid=p.grid;
         p.query_grid.x=unsigned((x->lq+7)/8);
         p.function=select_fp8(int(x->d),x->dtype);
         p.pack=select_pack(int(x->d),x->dtype);
+        if(integer) {
+            p.function=select_int8(p.d,x->dtype,x->algorithm==MW_INT8_FP8);
+            p.pack=select_signed(p.d,x->dtype);
+            p.rotary=nullptr;
+            p.rotary_pack={};
+        }
         p.mean_grid=p.key_grid=p.grid;
         p.mean_grid.x=unsigned(x->d/8);
         p.key_grid.x=unsigned((x->lkv+15)/16);
@@ -76,7 +88,17 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
         p.k=p.q+align(heads*x->lq*width);
         p.qs=p.k+align(heads*x->lkv*width);
         p.ks=p.qs+align(heads*x->lq*4);
-        p.scratch=p.ks+align(heads*p.key_grid.x*4);
+        p.scratch=p.ks+align(heads*(integer ? x->lkv : p.key_grid.x)*4);
+        if(x->algorithm==MW_INT8_FP8) {
+            p.values=select_value(x->dtype);
+            p.value_grid=p.grid;
+            p.value_grid.x=unsigned((x->lkv+31)/32);
+            p.stats=p.scratch;
+            p.packed_v=p.stats+align(heads*p.d*8);
+            uint64_t length=align(heads*p.value_grid.x*32*p.d);
+            if(length>INT64_MAX || p.packed_v>INT64_MAX-length) return MW_INVALID;
+            p.scratch=p.packed_v+length;
+        }
         if (p.scratch>INT64_MAX) return MW_INVALID;
         p.pk=p.q;
         p.pks=p.pk+align(heads*x->lkv*width);
@@ -96,10 +118,10 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
     const int sm=major*10+minor, targets[]={MW_TARGETS};
     bool native=false;
     for(int arch:targets) native|=arch==sm;
-    if(!native || (p.scratch && sm<89)) return MW_UNSUPPORTED;
+    if(!native || ((p.algorithm==MW_E4M3 || p.algorithm==MW_INT8_FP8) && sm<89)) return MW_UNSUPPORTED;
     cudaFuncAttributes attr{};
     const void *functions[]={p.function,p.copy,p.pack.mean,p.pack.query,p.pack.key,
-        p.rotary,p.rotary_pack.mean,p.rotary_pack.query,p.rotary_pack.key};
+        p.values.stats,p.values.encode,p.rotary,p.rotary_pack.mean,p.rotary_pack.query,p.rotary_pack.key};
     for(auto f:functions)
         if(f && (cudaFuncGetAttributes(&attr,f) || attr.binaryVersion!=sm)) return MW_INIT;
     *out = static_cast<mw_plan *>(std::malloc(sizeof(p)));
@@ -159,7 +181,7 @@ mw_status run(const mw_plan *p,const void *q,const void *k,const void *v,void *o
             if(required && tmp.overlaps(extra[i])) return MW_WORKSPACE;
         }
     }
-    const void *qs=nullptr,*ks=nullptr;
+    const void *qs=nullptr,*ks=nullptr,*vs=nullptr;
     if(storage) {
         auto base=static_cast<const unsigned char *>(storage);
         k=base+p->pk;
@@ -188,9 +210,19 @@ mw_status run(const mw_plan *p,const void *q,const void *k,const void *v,void *o
             if(cudaLaunchKernel(pack.mean,grid,dim3(256),mean,0,stream) ||
                cudaLaunchKernel(pack.key,p->key_grid,dim3(512),key,0,stream)) return MW_LAUNCH;
             k=pk;
+            if(p->algorithm==MW_INT8_FP8) {
+                vs=base+p->stats;
+                void *pv=base+p->packed_v;
+                int d=p->d;
+                void *stats[]={&g,&v,&vs};
+                void *values[]={&g,&v,&vs,&pv,&d};
+                if(cudaLaunchKernel(p->values.stats,p->mean_grid,dim3(256),stats,0,stream) ||
+                   cudaLaunchKernel(p->values.encode,p->value_grid,dim3(256),values,0,stream)) return MW_LAUNCH;
+                v=pv;
+            }
         }
     }
-    void *args[]={&g,&q,&k,&v,&o,&qs,&ks,&rot};
+    void *args[]={&g,&q,&k,&v,&o,&qs,&ks,&rot,&vs};
     auto kernel=options && !p->scratch ? p->rotary : p->function;
     return cudaLaunchKernel(kernel,p->grid,dim3(128),args,0,stream)==cudaSuccess ? MW_OK : MW_LAUNCH;
 }
@@ -198,6 +230,7 @@ mw_status run(const mw_plan *p,const void *q,const void *k,const void *v,void *o
 
 mw_status __cdecl mw_kv_sizes_v1(const mw_plan *p,mw_kv_layout_v1 *out) {
     if(!p || !out || uintptr_t(out)%8 || p->kv.storage_bytes>INT64_MAX) return MW_INVALID;
+    if(p->algorithm>=MW_INT8) return MW_UNSUPPORTED;
     *out=p->kv;
     return MW_OK;
 }
@@ -205,6 +238,7 @@ mw_status __cdecl mw_kv_sizes_v1(const mw_plan *p,mw_kv_layout_v1 *out) {
 mw_status __cdecl mw_prepare_kv_v1(const mw_plan *p,const void *k,const void *v,
                                     void *storage,uint64_t bytes,mw_stream_t stream) {
     if(!p) return MW_INVALID;
+    if(p->algorithm>=MW_INT8) return MW_UNSUPPORTED;
     Span dst{storage,p->kv.storage_bytes}, key{k,p->span[1]}, value{v,p->span[2]};
     if(!dst.valid(256) || bytes<dst.size || dst.size>INT64_MAX) return MW_WORKSPACE;
     if(!key.valid(16) || !value.valid(16) || dst.overlaps(key) || dst.overlaps(value)) return MW_INVALID;
@@ -230,6 +264,7 @@ mw_status __cdecl mw_prepare_kv_v1(const mw_plan *p,const void *k,const void *v,
 mw_status __cdecl mw_run_prepacked_v1(const mw_plan *p,const void *q,const void *storage,
                                       uint64_t length,void *o,void *work,uint64_t bytes,mw_stream_t s) {
     if(!p) return MW_INVALID;
+    if(p->algorithm>=MW_INT8) return MW_UNSUPPORTED;
     if(!storage || p->kv.storage_bytes>INT64_MAX || length<p->kv.storage_bytes) return MW_WORKSPACE;
     return run(p,q,nullptr,nullptr,o,work,bytes,s,storage,nullptr);
 }

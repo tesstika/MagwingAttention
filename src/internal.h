@@ -16,3 +16,9 @@ const void *select_fp8(int width, int dtype);
 const void *select_copy();
 const void *select_rotary(int width,int dtype);
 PackSet select_rotary_pack(int width,int dtype);
+
+
+struct ValuePack { const void *stats,*encode; };
+ValuePack select_value(int type);
+PackSet select_signed(int width,int type);
+const void *select_int8(int width,int type,bool fp8_value);

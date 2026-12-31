@@ -4,7 +4,7 @@ import torch as t
 import magwing_attn as mw
 
 
-def check(d,dt):
+def check(d,dt,alg):
     t.manual_seed(2026)
     b,h,n,m=2,3,65,129
     q,k,v=[t.randn(b,r,h,d,dtype=dt,device="cuda").transpose(1,2) for r in (n,m,m)]
@@ -12,7 +12,7 @@ def check(d,dt):
     k[0,0]=32
     q[0,0]=0
     o=t.empty(q.shape,dtype=dt,device="cuda")
-    desc=mw.descriptor(q,k,v,d**-.5,o,2)
+    desc=mw.descriptor(q,k,v,d**-.5,o,alg)
     p,size=mw.P(),mw.U()
     assert not mw.dll.mw_create_plan_v1(C.byref(desc), C.byref(p), C.byref(size))
     work=t.empty(size.value,dtype=t.uint8,device="cuda")
@@ -29,19 +29,33 @@ def check(d,dt):
     mean=read(b*h*d,t.float32).view(b,h,1,d)
     t.testing.assert_close(mean,k.float().mean(2,keepdim=True),rtol=0,atol=5e-6)
     a,c=[read(b*h*r*width,t.uint8).view(b,h,r,width) for r in (n,m)]
-    for x,packed,block in ((q.float(),a,1),(k.float()-mean,c,16)):
+    for x,packed,block in ((q.float(),a,1),(k.float()-mean,c,16 if alg==2 else 1)):
         scales=read(b*h*((x.size(2)+block-1)//block),t.float32).view(b,h,-1)
         sat=0
         for i,z in enumerate(x.split(block,2)):
             peak=z.abs().amax((2,3))
-            scale=t.where(peak==0,1.,(peak.double()/448).float())
+            limit=448 if alg==2 else 127
+            scale=t.where(peak==0,1.,(peak.double()/limit).float())
             t.testing.assert_close(scales[:,:,i],scale,rtol=0,atol=0)
-            val=(z/scale[:,:,None,None]).clamp(-448,448).to(t.float8_e4m3fn)
+            val=(z/scale[:,:,None,None]).clamp(-limit,limit)
+            val=val.to(t.float8_e4m3fn) if alg==2 else val.round().to(t.int8)
             y=packed[:,:,i*block:i*block+z.size(2)]
             assert t.equal(val.view(t.uint8),y[:,:,:,:d])
             assert not y[:,:,:,d:].any()
-            sat+=int((val.float().abs()==448).sum())
+            sat+=int((val.float().abs()==limit).sum())
         print(d,dt,block,"endpoint count",sat)
+    if alg==4:
+        stats=read(b*h*d*2,t.float32).view(b,h,1,d,2)
+        mu,sv=stats.unbind(-1)
+        t.testing.assert_close(mu,v.float().mean(2,keepdim=True),atol=1e-6,rtol=0)
+        z=v.float()-mu
+        expected=(z.abs().amax(2,keepdim=True).double()/448).float()
+        t.testing.assert_close(sv,expected,rtol=0,atol=0)
+        blocks=(m+31)//32
+        raw=read(b*h*blocks*d*32,t.uint8).view(b,h,blocks,d,32)
+        values=raw.transpose(-1,-2).reshape(b,h,-1,d)
+        assert not values[:,:,m:].any()
+        assert t.equal(values[:,:,:m],(z/sv).clamp(-448,448).to(t.float8_e4m3fn).view(t.uint8))
     assert offset==size.value
     assert t.isfinite(o).all()
     assert not mw.dll.mw_destroy_plan_v1(p)
@@ -49,4 +63,5 @@ def check(d,dt):
 
 for width in mw.widths:
     for dtype in mw.types:
-        check(width,dtype)
+        for algorithm in (2,3,4):
+            check(width,dtype,algorithm)

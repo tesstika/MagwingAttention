@@ -218,3 +218,47 @@ compiled image before returning a plan. The SM 12.0 compile reported
 eight spill bytes per direction for D=128 dense with a three-block
 minimum. A two-block minimum removes these spills. SM 8.0, 8.6 and 12.0
 remain compile-only.
+
+## 2026-12-31 · v0.4 · signed dot products and packed values
+
+The starting point is the v0.3 code in this repository. The mathematical
+inputs are the online softmax recurrence above, translation invariance,
+and the row sum of a normalized softmax. Instruction and register layout
+references are NVIDIA's [PTX ISA, matrix fragments for m16n8k32](https://docs.nvidia.com/cuda/parallel-thread-execution/#matrix-fragments-for-mma-m16n8k32),
+[mma](https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-mma),
+[cvt](https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-cvt)
+and [CUDA Programming Guide](https://docs.nvidia.com/cuda/cuda-programming-guide/).
+No third-party attention source, binary, template or tuning data was used.
+
+For each Q row and each independently centered K row take the maximum
+absolute channel magnitude M. Use M/127 for positive M, with a smallest
+positive float floor, and one for zero. Divide, round to nearest even and
+clip to the signed symmetric range. Pad the head width to a multiple of
+32 with zeros. Each four-byte register now carries four signed channels.
+The signed m16n8k32 operation sums products in int32. Even the D=160
+worst case is 160 × 127² = 2,580,640, so conversion to FP32 is exact.
+Multiply each score by its row and column scales and the base-two attention
+factor. Both query rows in each lane have independent scales, as do
+adjacent score columns. Algorithm 3 keeps the previous value product.
+
+For algorithm 4, let vbar be the valid-row mean of each value channel.
+The maximum centered magnitude is the larger distance of either endpoint
+from vbar. Reduce sum, minimum and maximum together. Store centered V
+using that magnitude divided by 448, again with a zero-channel unity
+scale. Store 32 adjacent keys per channel, padding the last tile with
+zero bytes. Four lanes read the two 16-byte halves directly into the
+column operand registers. The first implementation staged these bytes
+through shared memory and failed repeatability checks on long sequences.
+The direct loads passed the same repeated-call probe.
+
+In the online recurrence the weights exp2(score − running maximum) lie
+in [0,1]. Convert them after multiplication by 448. A lane has two
+adjacent probabilities from each eight-key fragment. Two four-lane
+shuffles select the two pairs needed to assemble one consecutive four-key
+register. Accumulate the resulting E4M3 matrix product in FP32, applying
+the online peak correction to the running numerator. The channel scale
+and 1/448 are constant over the entire reduction, so their multiplication
+can follow the last tile. Divide by the unrounded FP32 mass and restore
+vbar once. The identity before rounding follows from the normalized
+weights summing to one. Quantizing the probabilities changes their sum,
+so the approximation still needs a separate quality test.

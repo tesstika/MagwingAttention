@@ -68,16 +68,16 @@ def main():
     t.manual_seed(7091)
     args = inputs()
     print("triton present", importlib.util.find_spec("triton") is not None)
-    for alg in (1,2):
+    for alg in (1,2,3,4):
         print("opcheck",alg,t.library.opcheck(mw.op,(*args,0.125,alg)),flush=True)
     assert mw.select(*args)[1] == "stock/grad"
     with t.no_grad():
         routing(args)
         for dt in mw.types:
             for d in mw.widths:
-                for alg in (1,2):
+                for alg in (1,2,3,4):
                     streams(dt,d,alg)
-        for a,kws,why in [(inputs(40),{},"width"), (args,{"algorithm":3},"algorithm"),
+        for a,kws,why in [(inputs(40),{},"width"), (args,{"algorithm":5},"algorithm"),
                           (args,dict(attn_mask=t.ones(65,77,device="cuda",dtype=t.bool)),"mask"),
                           (args,dict(is_causal=True),"causal"),
                           (tuple(z[...,::2] for z in inputs(128)),{},"stride")]:

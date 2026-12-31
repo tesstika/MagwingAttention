@@ -40,23 +40,26 @@ def main():
         mapping(d)
         # PV reduces 16 elements per instruction. Packed QK reduces 32.
         hmma = block.count("HMMA.16816.F32")
-        fp8="Lb1ELb0E" in symbol
-        rotary="Lb0ELb1E" in symbol
-        if fp8:
+        packed,rotary,signed,pv8 = [x=="1" for x in re.findall("Lb([01])E",symbol)]
+        alg = 4 if pv8 else 3 if signed else 2 if packed else 1
+        if packed:
             mapping(((d+31)//32)*16)
-        assert hmma == (2 if fp8 else 4)*(d//16)*(n//16), symbol
-        assert block.count("QMMA.16832.F32.E4M3.E4M3")== (2*((d+31)//32)*(n//16) if fp8 else 0)
-        assert ("HMMA.16816.F32.BF16" in block) == (dtype == "BF16")
-        for inst in ("LDSM.16.M88.4","LDSM.16.MT88.4","LDGSTS.E.BYPASS.128",
-                     "LDGDEPBAR","DEPBAR.LE","MUFU.EX2"):
+        dots = 2*((d+31)//32)*(n//16)
+        assert hmma == (0 if pv8 else 2 if packed else 4)*(d//16)*(n//16), symbol
+        assert block.count("IMMA.16832.S8.S8")== (dots if signed else 0), symbol
+        assert block.count("QMMA.16832.F32.E4M3.E4M3")== (d//8 if pv8 else dots if alg==2 else 0), symbol
+        assert ("HMMA.16816.F32.BF16" in block) == (dtype == "BF16" and not pv8)
+        if not pv8:
+            assert "LDSM.16.MT88.4" in block
+        for inst in ("LDSM.16.M88.4","LDGSTS.E.BYPASS.128","LDGDEPBAR","DEPBAR.LE","MUFU.EX2"):
             assert inst in block, (symbol,inst)
         line = info.split("Function "+symbol+":",1)[1].strip().splitlines()[0]
         resources = dict(re.findall(r"(\w+):(\d+)",line))
         assert resources["STACK"] == resources["LOCAL"] == "0", line
-        assert int(resources["SHARED"]) == 2*n*(2*d+(((d+31)//32)*32 if fp8 else 2*d)), line
-        print(d,dtype,1+fp8,rotary,n,hmma,line)
-        seen.add((d,dtype,fp8,rotary))
-    assert seen == {(d,t,f,r) for f,r in ((False,False),(False,True),(True,False))
+        assert int(resources["SHARED"]) == 2*n*((0 if pv8 else 2*d)+(((d+31)//32)*32 if packed else 2*d)), line
+        print(d,dtype,alg,rotary,n,hmma,line)
+        seen.add((d,dtype,alg,rotary))
+    assert seen == {(d,t,f,r) for f,r in ((1,False),(1,True),(2,False),(3,False),(4,False))
                     for d in ((64,128) if r else (64,80,96,128,160)) for t in ("FP16","BF16")}
 
 

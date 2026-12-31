@@ -88,7 +88,7 @@ def close():
 
 
 def metadata(q, k, v, scale, algorithm):
-    if algorithm not in (1,2):
+    if algorithm not in (1,2,3,4):
         return "algorithm"
     if not math.isfinite(scale) or abs(scale) > 3.40282346e38:
         return "scale"
@@ -150,7 +150,7 @@ def select(q, k, v, attn_mask=None, dropout_p=0., is_causal=False, *,
             return stock(a, b, c, attn_mask, dropout_p, is_causal,
                          scale=scale, enable_gqa=enable_gqa)
         return fallback, "stock/" + reason
-    kind = "dense" if algorithm == 1 else "e4m3"
+    kind = {1:"dense",2:"e4m3",3:"int8",4:"int8_fp8"}[algorithm]
     sm = "".join(map(str, torch.cuda.get_device_capability(q.device)))
     label = f"sm{sm}/{kind}/{q.dtype}/d{q.size(3)}"
     return (lambda a, b, c: op(a, b, c, factor, algorithm)), label

@@ -10,6 +10,32 @@ using U = unsigned;
 struct E4 {};
 struct Quad { float x[4]; };
 struct Left { U x[4]; };
+struct IntegerQuad { int x[4]; };
+
+__device__ __forceinline__ void dot8(IntegerQuad &c,const Left &a,U b0,U b1) {
+#if __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+r"(c.x[0]), "+r"(c.x[1]), "+r"(c.x[2]), "+r"(c.x[3])
+        : "r"(a.x[0]), "r"(a.x[1]), "r"(a.x[2]), "r"(a.x[3]), "r"(b0), "r"(b1));
+#endif
+}
+
+// Each score register pair covers two keys. Gather four consecutive
+// probabilities into a lane word for the k32 left operand.
+__device__ __forceinline__ U probability(const Quad &a,const Quad &b,int row) {
+    unsigned short x=0,y=0;
+#if __CUDA_ARCH__ >= 890
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(x)
+        : "f"(448.f*a.x[2*row+1]), "f"(448.f*a.x[2*row]));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(y)
+        : "f"(448.f*b.x[2*row+1]), "f"(448.f*b.x[2*row]));
+#endif
+    U both=U(x)|(U(y)<<16);
+    int src=2*(threadIdx.x%2);
+    U lo=__shfl_sync(0xffffffff,both,src,4),hi=__shfl_sync(0xffffffff,both,src+1,4);
+    return threadIdx.x&2 ? (lo>>16)|(hi&0xffff0000u) : (lo&65535u)|(hi<<16);
+}
 
 template<class T>
 __device__ __forceinline__ U pair(T a, T b) {
@@ -97,6 +123,14 @@ __device__ __forceinline__ void fetch(uint4 *dst, const U *k, const U *v, int ks
     }
 }
 
+template<bool PackedV,int D,int N,int W>
+__device__ __forceinline__ void load_stage(uint4 *dst,const U *k,const U *v,int ks,int vs,int64_t left) {
+    if constexpr(PackedV) {
+        static_assert(N==32);
+        copy_tile<W,N>(dst,k,ks,left);
+    } else fetch<D,N,W>(dst,k,v,ks,vs,left);
+}
+
 template<int D, bool transpose>
 __device__ __forceinline__ Left matrix(uint4 *tile, int row, int col) {
     int lane = threadIdx.x % 32;
@@ -127,16 +161,16 @@ constexpr bool wide_budget=false;
 #endif
 // One warp updates 16 rows. Four adjacent lanes share two softmax states.
 #ifdef MW_SMALL_D128
-template<int D, class T, bool FP8=false, bool Rotary=false, int N = D == 128 && !FP8 ? 16 : (D == 80 ? 64 : 32)>
-__global__ void __launch_bounds__(128, (Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 || (D == 128 && !FP8) ? 4 : 3))
+template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, int N = Signed ? 32 : D == 128 && !FP8 ? 16 : (D == 80 ? 64 : 32)>
+__global__ void __launch_bounds__(128, (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 || (D == 128 && !FP8) ? 4 : 3))
 #else
-template<int D, class T, bool FP8=false, bool Rotary=false, int N = D == 80 ? 64 : 32>
-__global__ void __launch_bounds__(128, (Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 ? 4 : 3))
+template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, int N = Signed ? 32 : D == 80 ? 64 : 32>
+__global__ void __launch_bounds__(128, (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 ? 4 : 3))
 #endif
-dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, const float *ks, mw_rotary_v1 rot) {
+dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, const float *ks, mw_rotary_v1 rot,const float2 *vs) {
     constexpr int W=FP8 ? ((D+31)/32)*16 : D;
     constexpr int count=N*(W/8);
-    __shared__ __align__(128) uint4 stages[2][count+N*(D/8)];
+    __shared__ __align__(128) uint4 stages[2][count+(PackedV ? 0 : N*(D/8))];
     const int lane = threadIdx.x % 32, r = lane/4, t = lane%4;
     const int64_t row = 64LL*blockIdx.x + 16*(threadIdx.x/32) + r;
     int64_t origin[4];
@@ -181,23 +215,26 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
     Quad numerator[D/8] = {};
     float peak[2] = {-CUDART_INF_F,-CUDART_INF_F}, mass[2] = {};
     k += origin[1];
-    v += origin[2];
+    if constexpr(PackedV) {
+        v+=head*((g.nk+31)/32)*D*8;
+        vs+=head*D;
+    } else v+=origin[2];
     float scale2 = g.scale * 1.4426950408889634f;
     float row_scale[2]={scale2,scale2};
     if constexpr (FP8) {
         #pragma unroll
         for(int a=0;a<2;++a)
             if(row+8*a<g.nq) row_scale[a]*=qs[head*g.nq+row+8*a];
-        ks += head*((g.nk+15)/16);
+        ks += head*(Signed ? g.nk : (g.nk+15)/16);
     }
-    fetch<D,N,W>(stages[0], k, v, step[1], step[2], g.nk);
+    load_stage<PackedV,D,N,W>(stages[0], k, v, step[1], step[2], g.nk);
     asm volatile("cp.async.commit_group;" ::: "memory");
     int current = 0;
     for (int64_t start = 0; start < g.nk; start += N, current ^= 1) {
         if (start+N < g.nk) {
             k += N*step[1];
-            v += N*step[2];
-            fetch<D,N,W>(stages[current^1], k, v, step[1], step[2], g.nk-start-N);
+            if constexpr(!PackedV) v+=N*step[2];
+            load_stage<PackedV,D,N,W>(stages[current^1], k, v, step[1], step[2], g.nk-start-N);
         }
         // An empty final group lets the last iteration use the same wait.
         asm volatile("cp.async.commit_group; cp.async.wait_group 1;" ::: "memory");
@@ -213,18 +250,24 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
             __syncthreads();
         }
         [[maybe_unused]] float key_scale[N/16];
-        if constexpr(FP8) {
+        if constexpr(FP8 && !Signed) {
             #pragma unroll
             for(int j=0;j<N/16;++j) key_scale[j]=j*16<valid ? ks[start/16+j] : 0;
         }
         Quad scores[N/8] = {};
+        [[maybe_unused]] IntegerQuad integers[N/8] = {};
         #pragma unroll
         for (int i = 0; i < W/16; ++i) {
             #pragma unroll
             for (int j = 0; j < N/16; ++j) {
                 Left b = matrix<W,false>(stages[current],16*j,2*i);
-                product<std::conditional_t<FP8,E4,T>>(scores[2*j],query[i],b.x[0],b.x[2]);
-                product<std::conditional_t<FP8,E4,T>>(scores[2*j+1],query[i],b.x[1],b.x[3]);
+                if constexpr(Signed) {
+                    dot8(integers[2*j],query[i],b.x[0],b.x[2]);
+                    dot8(integers[2*j+1],query[i],b.x[1],b.x[3]);
+                } else {
+                    product<std::conditional_t<FP8,E4,T>>(scores[2*j],query[i],b.x[0],b.x[2]);
+                    product<std::conditional_t<FP8,E4,T>>(scores[2*j+1],query[i],b.x[1],b.x[3]);
+                }
             }
         }
         #pragma unroll
@@ -236,7 +279,11 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
                 for (int b = 0; b < 2; ++b) {
                     float &x = scores[j].x[2*a+b];
                     float factor=row_scale[a];
-                    if constexpr(FP8) factor*=key_scale[j/2];
+                    if constexpr(Signed) {
+                        int column=8*j+2*t+b;
+                        x=float(integers[j].x[2*a+b]);
+                        factor*=column<valid ? ks[start+column] : 0.f;
+                    } else if constexpr(FP8) factor*=key_scale[j/2];
                     x = 8*j+2*t+b < valid ? x*factor : -CUDART_INF_F;
 #ifdef MW_DIAGNOSTICS
                     if (8*j+2*t+b < valid && !isfinite(x)) asm volatile("trap;");
@@ -267,7 +314,20 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
                 numerator[j].x[2*a+1] *= gain;
             }
         }
-        #pragma unroll
+        if constexpr(PackedV) {
+            Left weights;
+            #pragma unroll
+            for(int a=0;a<4;++a)
+                weights.x[a]=probability(scores[2*(a/2)],scores[2*(a/2)+1],a%2);
+            #pragma unroll
+            for(int i=0;i<D/8;++i) {
+                // V already has column-major k32 fragments. Each four-lane
+                // group reads two contiguous 16-byte halves directly.
+                const U *col=v+(8*i+r)*8+t;
+                product<E4>(numerator[i],weights,col[0],col[4]);
+            }
+            v+=D*8;
+        } else
         for (int j = 0; j < N/16; ++j) {
             Left weights;
             #pragma unroll
@@ -297,7 +357,13 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
             #pragma unroll
             for (int i = 0; i < D/8; ++i) {
                 float *u = &numerator[i].x[2*a];
-                o[origin[3]+y*step[3]+4*i+t] = pair(T(u[0]*inv),T(u[1]*inv));
+                float x=u[0]*inv,z=u[1]*inv;
+                if constexpr(PackedV) {
+                    float2 l=vs[8*i+2*t],h=vs[8*i+2*t+1];
+                    x=fmaf(x,l.y/448.f,l.x);
+                    z=fmaf(z,h.y/448.f,h.x);
+                }
+                o[origin[3]+y*step[3]+4*i+t]=pair(T(x),T(z));
             }
         }
     }
@@ -328,4 +394,16 @@ const void *select_rotary(int d,int type) {
     if(d==128) return type==MW_FP16 ? (const void*)dense<128,__half,false,true>
                                      : (const void*)dense<128,__nv_bfloat16,false,true>;
     return nullptr;
+}
+
+
+template<int D,class T>
+static const void *integer_kernel(bool packed) {
+    return packed ? (const void*)dense<D,T,true,false,true,true>
+                  : (const void*)dense<D,T,true,false,true,false>;
+}
+const void *select_int8(int d,int type,bool packed) {
+#define PICK(x) case x: return type==MW_FP16 ? integer_kernel<x,__half>(packed) : integer_kernel<x,__nv_bfloat16>(packed)
+    switch(d) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); default: return nullptr; }
+#undef PICK
 }

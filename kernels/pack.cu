@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <type_traits>
 #include "rotary.cuh"
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -56,7 +57,7 @@ __global__ void rotary_center(Geometry g,const T *k,float *mean,mw_rotary_v1 rot
 }
 
 // One warp per row. Only K combines maxima across warps.
-template<int D,class T,int I,bool Rotary=false>
+template<int D,class T,int I,bool Rotary=false,bool Signed=false>
 __global__ void pack(Geometry g,const T *src,const float *mean,unsigned char *out,
                      float *scales,mw_rotary_v1 rot) {
     constexpr int P=(D+31)/32*32, C=P>128 ? 8 : 4;
@@ -90,23 +91,75 @@ __global__ void pack(Geometry g,const T *src,const float *mean,unsigned char *ou
         }
     }
     top=largest(top);
-    if constexpr(I) {
+    if constexpr(I && !Signed) {
         __shared__ float peaks[16];
         if(!lane) peaks[warp]=top;
         __syncthreads();
         top=largest(peaks[lane%16]);
     }
-    float scale=top==0 ? 1.f : fmaxf(top/448.f,0x1p-149f);
-    if constexpr(I) {
+    float scale=top==0 ? 1.f : fmaxf(top/(Signed ? 127.f : 448.f),0x1p-149f);
+    if constexpr(I && !Signed) {
         if(!threadIdx.x) scales[h*gridDim.x+blockIdx.x]=scale;
     } else if(!lane && y<rows) scales[h*rows+y]=scale;
     if(y<rows && c<P) {
         using Word=std::conditional_t<C==8,uint2,unsigned>;
         Word result;
-        #pragma unroll
+        if constexpr(Signed) {
+            #pragma unroll
+            for(int j=0;j<C;++j)
+                reinterpret_cast<signed char *>(&result)[j]=
+                    static_cast<signed char>(max(-127,min(127,__float2int_rn(val[j]/scale))));
+        } else
         for(int j=0;j<C/2;++j)
             reinterpret_cast<unsigned short *>(&result)[j]=encode(val[2*j]/scale,val[2*j+1]/scale);
         *reinterpret_cast<Word *>(out+(h*rows+y)*P+c)=result;
+    }
+}
+
+// Eight channel columns per CTA. Extrema and the sum need just one
+// traversal since translation preserves the ordering of the samples.
+template<class T>
+__global__ void value_stats(Geometry g,const T *v,float2 *stats) {
+    int c=blockIdx.x*8+threadIdx.x%8;
+    int lane=threadIdx.x/8;
+    v+=blockIdx.z*g.step[2][0]+blockIdx.y*g.step[2][1]+c;
+    float sum=0,lo=INFINITY,hi=-INFINITY;
+    for(int64_t y=lane;y<g.nk;y+=32) {
+        float a=float(v[y*g.step[2][2]]);
+        sum+=a;
+        lo=fminf(lo,a);
+        hi=fmaxf(hi,a);
+    }
+    __shared__ float3 part[32][8];
+    part[lane][c%8]=make_float3(sum,lo,hi);
+    __syncthreads();
+    float3 z=part[threadIdx.x%32][threadIdx.x/32];
+    for(int i=16;i;i/=2) {
+        z.x+=__shfl_down_sync(0xffffffff,z.x,i);
+        z.y=fminf(z.y,__shfl_down_sync(0xffffffff,z.y,i));
+        z.z=fmaxf(z.z,__shfl_down_sync(0xffffffff,z.z,i));
+    }
+    if(threadIdx.x%32==0) {
+        float mean=z.x/float(g.nk);
+        float peak=fmaxf(fabsf(z.y-mean),fabsf(z.z-mean));
+        int64_t head=int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
+        stats[(head*gridDim.x+blockIdx.x)*8+threadIdx.x/32]=
+            make_float2(mean,peak==0 ? 1.f : fmaxf(peak/448.f,0x1p-149f));
+    }
+}
+
+// Store V as [head, key tile, channel, 32 keys] for column operands.
+template<class T>
+__global__ void value_bytes(Geometry g,const T *v,const float2 *stats,unsigned short *dst,int d) {
+    int64_t h=int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
+    v+=blockIdx.z*g.step[2][0]+blockIdx.y*g.step[2][1];
+    for(int i=threadIdx.x;i<16*d;i+=256) {
+        int c=i%d;
+        int64_t y=32LL*blockIdx.x+2*(i/d);
+        float2 s=stats[h*d+c];
+        float a=y<g.nk ? (float(v[y*g.step[2][2]+c])-s.x)/s.y : 0;
+        float b=y+1<g.nk ? (float(v[(y+1)*g.step[2][2]+c])-s.x)/s.y : 0;
+        dst[((h*gridDim.x+blockIdx.x)*d+c)*16+i/d]=encode(a,b);
     }
 }
 
@@ -137,5 +190,22 @@ PackSet select_pack(int d,int type) {
 PackSet select_rotary_pack(int d,int type) {
 #define PICK(x) case x: return type==MW_FP16 ? kernels<x,__half,true>() : kernels<x,__nv_bfloat16,true>()
     switch(d) { PICK(64); PICK(128); default: return {}; }
+#undef PICK
+}
+
+
+ValuePack select_value(int type) {
+    if(type==MW_FP16) return {(const void*)value_stats<__half>,(const void*)value_bytes<__half>};
+    return {(const void*)value_stats<__nv_bfloat16>,(const void*)value_bytes<__nv_bfloat16>};
+}
+
+template<int D,class T>
+static PackSet signed_set() {
+    return {(const void*)center<D,T>,(const void*)pack<D,T,0,false,true>,
+            (const void*)pack<D,T,1,false,true>};
+}
+PackSet select_signed(int d,int type) {
+#define PICK(x) case x: return type==MW_FP16 ? signed_set<x,__half>() : signed_set<x,__nv_bfloat16>()
+    switch(d) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); default: return {}; }
 #undef PICK
 }

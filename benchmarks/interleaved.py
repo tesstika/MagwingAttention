@@ -49,11 +49,12 @@ def paired(blocks, order):
     return records
 
 
-def bench(shape,kind,alg,complete):
+def bench(shape,kind,alg,complete,args=None):
     if len(complete)==16:
         return
     if kind=="score":
-        args = [inputs(shape),inputs(shape)]
+        if args is None:
+            args = [inputs(shape),inputs(shape)]
         arms = dict(A=[partial(mw.stock,*x) for x in args],
                     B=[partial(mw.op,*x,shape[-1]**-.5,alg) for x in args])
     else:

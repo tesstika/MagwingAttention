@@ -94,7 +94,7 @@ mw_stream_t current(int device) {
 }
 
 mw_desc_v1 descriptor(const Tensor &q,const Tensor &k,const Tensor &v,double scale,int64_t algorithm) {
-    check((algorithm==MW_DENSE || algorithm==MW_E4M3) && q.is_cuda() && q.dim()==4,"expected dense CUDA attention");
+    check((algorithm>=MW_DENSE && algorithm<=MW_INT8_FP8) && q.is_cuda() && q.dim()==4,"expected dense CUDA attention");
     auto dtype = q.scalar_type();
     check(dtype==ScalarType::Half || dtype==ScalarType::BFloat16,"unsupported dtype");
     auto shape = q.sizes();
