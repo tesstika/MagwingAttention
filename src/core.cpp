@@ -42,7 +42,7 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
         x->lq <= 0 || x->lkv <= 0 || x->d <= 0) return MW_INVALID;
     if ((x->algorithm < MW_DENSE || x->algorithm > MW_INT8_FP8) || (x->dtype != MW_FP16 && x->dtype != MW_BF16))
         return MW_UNSUPPORTED;
-    if (x->d > 160) return MW_UNSUPPORTED;
+    if (x->d > 160 && x->d != 256) return MW_UNSUPPORTED;
     mw_plan p{};
     p.function = select_kernel(int(x->d), x->dtype);
     if (!p.function) return MW_UNSUPPORTED;
@@ -80,10 +80,10 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
         p.function=select_fp8(int(x->d),x->dtype);
         p.pack=select_pack(int(x->d),x->dtype);
         if(integer) {
-            bool full=x->lkv<=INT32_MAX && x->lkv%64==0;
-            p.inline_q=(p.d==64 || (p.d==128 && x->algorithm==MW_INT8_FP8)) && full;
+            bool full=x->lkv<=INT32_MAX && x->lkv%(p.d==256 ? 32 : 64)==0;
+            p.inline_q=(p.d==64 || ((p.d==128 || p.d==256) && x->algorithm==MW_INT8_FP8)) && full;
             p.function=select_int8(p.d,x->dtype,x->algorithm==MW_INT8_FP8,full);
-            if(x->lkv>=1024 && x->lkv%32==0)
+            if(x->lkv>=1024 && (p.d==256 || x->lkv%32==0))
                 p.parallel=select_parallel(p.d,x->dtype,x->algorithm==MW_INT8_FP8);
             p.pack=select_signed(p.d,x->dtype);
             p.rotary=nullptr;

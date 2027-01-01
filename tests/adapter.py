@@ -84,7 +84,7 @@ def main():
             for d in mw.widths:
                 for alg in (1,2,3,4):
                     streams(dt,d,alg)
-                    if d in (64,128) and alg in (3,4):
+                    if d in (64,128,256) and alg in (3,4):
                         streams(dt,d,alg,128)
                         streams(dt,d,alg,1024)
         for a,kws,why in [(inputs(40),{},"width"), (args,{"algorithm":5},"algorithm"),

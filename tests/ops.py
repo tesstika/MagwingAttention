@@ -42,7 +42,7 @@ def unfused(x,c,s,g,eps,mode):
 
 
 def numerical(log):
-    failed = 0
+    failed = static = rotary = 0
     for d,dt,tr,alg in itertools.product(mw.widths,mw.types,(False,True),(1,2)):
         for n,m in [(65,129),(77,77),(4095,4095)]:
             q,k,v = inputs(d,dt,n,m,tr)
@@ -51,6 +51,7 @@ def numerical(log):
             snapshot = cache.data.clone()
             assert t.equal(cache(q),mw.op(q,k,v,scale,alg))
             assert t.equal(cache.data,snapshot)
+            static += 1
             if d not in (64,128):
                 continue
             for mode,(width,affine) in itertools.product((0,1),(
@@ -68,11 +69,12 @@ def numerical(log):
                 if alg==2:
                     limits = (.15,.05,.9985)
                 passed = worst[0]<=limits[0] and worst[1]<=limits[1] and worst[2]>=limits[2]
+                rotary += 1
                 failed += not passed
                 print(json.dumps(dict(d=d,n=n,m=m,dtype=str(dt),blhd=tr,algorithm=alg,
                       mode=mode,width=width,gamma=str(affine),eps=eps,worst=worst,passed=passed)),
                       file=log,flush=True)
-    print("120 static comparisons and 384 rotary fixtures completed",flush=True)
+    print(f"{static} static comparisons and {rotary} rotary fixtures completed",flush=True)
     assert failed==0, failed
 
 

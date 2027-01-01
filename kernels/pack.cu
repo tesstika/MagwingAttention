@@ -199,7 +199,8 @@ __global__ void transpose_values(Geometry g,const T *v,const float2 *stats,uint4
     int row=threadIdx.x/G;
     int64_t y=32LL*blockIdx.x+row;
     v+=blockIdx.z*g.step[2][0]+blockIdx.y*g.step[2][1];
-    uint4 data=*reinterpret_cast<const uint4 *>(v+y*g.step[2][2]+c);
+    uint4 data{};
+    if(D!=256 || y<g.nk) data=*reinterpret_cast<const uint4 *>(v+y*g.step[2][2]+c);
     __shared__ unsigned words[32][D/4+1];
     #pragma unroll
     for(int j=0;j<8;j+=4) {
@@ -207,7 +208,7 @@ __global__ void transpose_values(Geometry g,const T *v,const float2 *stats,uint4
         #pragma unroll
         for(int i=0;i<4;++i) {
             float2 s=stats[h*D+c+j+i];
-            a[i]=(float(reinterpret_cast<T *>(&data)[j+i])-s.x)/s.y;
+            a[i]=(D!=256 || y<g.nk) ? (float(reinterpret_cast<T *>(&data)[j+i])-s.x)/s.y : 0.f;
         }
         words[row][(c+j)/4]=unsigned(encode(a[0],a[1]))|(unsigned(encode(a[2],a[3]))<<16);
     }
@@ -284,7 +285,7 @@ __global__ void value_bytes(Geometry g,const T *v,const float2 *stats,unsigned s
     v+=blockIdx.z*g.step[2][0]+blockIdx.y*g.step[2][1];
     // Each lane reads four key rows for one channel. The packed word
     // order matches a score lane, removing all PV shuffles.
-    __shared__ unsigned words[8][164];
+    __shared__ unsigned words[8][260];
     for(int i=threadIdx.x;i<8*d;i+=256) {
         int c=i%d, slot=i/d;
         int64_t y=32LL*blockIdx.x+(slot/4)*16+2*(slot%4);
@@ -326,7 +327,7 @@ static PackSet kernels() {
 }
 PackSet select_pack(int d,int type) {
 #define PICK(x) case x: return type==MW_FP16 ? kernels<x,__half>() : kernels<x,__nv_bfloat16>()
-    switch(d) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); default: return {}; }
+    switch(d) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); PICK(256); default: return {}; }
 #undef PICK
 }
 PackSet select_rotary_pack(int d,int type) {
@@ -348,7 +349,7 @@ static PackSet signed_set() {
 }
 PackSet select_signed(int d,int type) {
 #define PICK(x) case x: return type==MW_FP16 ? signed_set<x,__half>() : signed_set<x,__nv_bfloat16>()
-    switch(d) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); default: return {}; }
+    switch(d) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); PICK(256); default: return {}; }
 #undef PICK
 }
 
@@ -360,6 +361,6 @@ static ParallelPack parallel_set(bool mixed) {
 }
 ParallelPack select_parallel(int d,int type,bool mixed) {
 #define PICK(x) case x: return type==MW_FP16 ? parallel_set<x,__half>(mixed) : parallel_set<x,__nv_bfloat16>(mixed)
-    switch(d) { PICK(64); PICK(128); default: return {}; }
+    switch(d) { PICK(64); PICK(128); PICK(256); default: return {}; }
 #undef PICK
 }

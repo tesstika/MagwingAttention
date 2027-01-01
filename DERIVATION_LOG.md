@@ -381,3 +381,29 @@ the exponentiation. CPU validation accepts unique monotone columns only.
 The cost schedule is an immutable permutation of complete CTAs, sorted by
 selected logical block count, with deterministic flattened-index tie breaking.
 It uses no mutable counter and cannot carry state between graph replays.
+
+# v0.7 wide heads and paired rotation
+
+Each of 128 threads owns 64 × 256 / 128 = 128 FP32 output elements.
+Two buffers of uncompressed K and V at N=16 need 32 KiB. At N=32,
+byte K plus 16-bit V needs 48 KiB, and byte K plus byte V needs
+32 KiB. Use zero-initialized FP32 accumulators for 32-key E4M3
+MMA partials and a separate FP32 addition to the running numerator.
+Feeding the running sum back through MMA left nonzero residuals for
+exactly opposing, equal-weight value tiles. The CTA waits for the current
+stage and joins all readers before refilling the alternate stage.
+For nonempty partial tiles, a masked INT8 lane may read the last
+valid key scale. The invalid score is replaced with negative infinity
+before exponentiation. The transposed V pack writes zero on padded rows.
+
+The independent experiment is motivated by the rotation idea in
+[TurboQuant, arXiv 2504.19874](https://arxiv.org/abs/2504.19874).
+For a power-of-two width d, form the Sylvester matrix H by starting
+with [1] and recursively stacking [H,H] over [H,-H]. The orthogonal
+matrix R = diag(s) H / sqrt(d) uses independent seeded signs s.
+The prequantization score is (Q R)(K R)^T = Q K^T. Centering keys
+commutes with R, and the centering term is constant across keys in
+each query row. Apply both transforms after positional encoding
+because the model's positional operators need not commute with R.
+The finite-precision rotation and quantizer each introduce errors,
+which are measured separately. No third-party implementation is used.

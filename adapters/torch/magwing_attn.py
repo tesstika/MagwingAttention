@@ -12,7 +12,7 @@ from torch.nn.functional import scaled_dot_product_attention as stock
 P = C.c_void_p
 U = C.c_uint64
 I = C.c_int64
-widths = (64, 80, 96, 128, 160)
+widths = (64, 80, 96, 128, 160, 256)
 types = (torch.float16, torch.bfloat16)
 
 

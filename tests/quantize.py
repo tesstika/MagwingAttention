@@ -28,7 +28,8 @@ def check(d,dt,alg,m=129):
         return dst
     mean=read(b*h*d,t.float32).view(b,h,1,d)
     t.testing.assert_close(mean,k.float().mean(2,keepdim=True),rtol=0,atol=5e-6)
-    inline=m%64==0 and (alg==4 or alg==3 and d==64) and d in (64,128)
+    inline=(m%64==0 and (alg==4 or alg==3 and d==64) and d in (64,128)
+            or m%32==0 and alg==4 and d==256)
     a=None if inline else read(b*h*n*width,t.uint8).view(b,h,n,width)
     c=read(b*h*m*width,t.uint8).view(b,h,m,width)
     for x,packed,block in ((q.float(),a,1),(k.float()-mean,c,16 if alg==2 else 1)):
@@ -74,8 +75,8 @@ for width in mw.widths:
 
 
 # Exercise both the inline and separate Q layouts with split statistics.
-for width in (64,128):
+for width in (64,128,256):
     for dtype in mw.types:
         for algorithm in (3,4):
-            for keys in (1024,1056):
+            for keys in ((1024,1056,1071) if width==256 else (1024,1056)):
                 check(width,dtype,algorithm,keys)

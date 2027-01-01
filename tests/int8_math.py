@@ -39,7 +39,7 @@ def reference(q,k,v,alg):
         num=num*gain
         for w,z in zip(rounded.split(32,-1),y.split(32,-2)):
             partial=w @ z
-            num+=partial.half().float() if alg==4 else partial
+            num+=partial.half().float() if alg==4 and q.size(-1)!=256 else partial
     z=num/mass
     return (z*(scale/3.5)+mean if alg==4 else z).to(dt)
 

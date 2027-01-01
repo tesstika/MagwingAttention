@@ -1,4 +1,4 @@
-# MagwingAttention 0.6.1
+# MagwingAttention 0.7.0
 
 An experimental dense attention DLL for Windows x64 and NVIDIA GPUs.
 Only SM 8.9 has been tested on hardware.
@@ -6,6 +6,33 @@ It computes non-causal forward inference with FP16 or BF16 input and output,
 FP32 softmax statistics and FP32 accumulators. The core has no Torch or Python
 dependency. Use stock attention as the baseline. This release makes no speed
 or model-quality claim.
+
+## Wide heads
+
+D=256 supports algorithms 1–4 with FP16 or BF16 input and output on
+SM 8.9. The original C ABI, Torch schemas and dense layouts are unchanged.
+Algorithm 1 uses 16 keys per tile. The quantized paths use 32. Algorithm
+4 uses an FP32 partial for every 32 E4M3 products and adds each
+partial to a separate FP32 running sum at this width. D=256 supports neither fused rotary nor block-sparse
+attention. Apply model-specific normalization and positional encoding
+before calling the dense operator. The caller must route masking, causal
+attention, dropout and unsupported shapes to a compatible backend.
+
+With the Torch build and environment below, run the focused checks
+and alternating CUDA event benchmark using these commands.
+
+```powershell
+python -B tests/phase07.py
+python -B tests/phase07.py 18,2384,256 18,4176,256 24,4608,128
+```
+
+The first command compares FP64 attention, forced Flash and both output
+layouts. Its relative error bounds are regression tripwires for seeded
+Gaussian inputs. They do not establish image fidelity. To study a matched
+signed rotation, supply trusted local files containing three post-position
+tensors, each of shape [1,1,L,D], to `python -B tests/hadamard07.py`.
+This experiment uses a seeded, normalized Sylvester matrix for both Q and
+K. It leaves V unchanged and makes no change to dispatch or the ABI.
 
 ## Additive block-sparse prototype
 
@@ -60,8 +87,7 @@ Lazy rescaling is not enabled in the release build by default.
 
 `tests/phase06.py` contains masked FP32 reference checks, graph tests, torture
 patterns and interleaved timing. It accepts a mode and `--output` JSONL path.
-`tests/build06.ps1` records the tested machine's explicit toolchain locations;
-the generic CMake build below remains the portable build entry point.
+Use the CMake commands below to build each configuration in a separate directory.
 
 ## Build
 
@@ -107,7 +133,7 @@ for the same understood prefix. Flags, minor version and reserved fields
 must be zero.
 
 All strides are in elements. Q and O have logical shape [B,H,Lq,D], K and
-V have [B,H,Lkv,D]. B,H,Lq,Lkv are positive. D is 64, 80, 96, 128 or 160.
+V have [B,H,Lkv,D]. B,H,Lq,Lkv are positive. D is 64, 80, 96, 128, 160 or 256.
 For each tensor independently use strides (HLD,LD,D,1) for BHLD or
 (HLD,D,HD,1) for transposed BLHD. B and H each fit 65535. The query grid
 and signed byte spans must fit their respective limits. Use 16-byte aligned
@@ -158,7 +184,7 @@ only.
 | Algorithm | Scores | Value product | Native targets |
 |---|---|---|---|
 | 3, MW_INT8 | signed INT8, int32 accumulator | FP16/BF16, FP32 accumulator | 80, 86, 89, 120 |
-| 4, MW_INT8_FP8 | signed INT8, int32 accumulator | E4M3, FP16 partials and FP32 running sum | 89, 120 |
+| 4, MW_INT8_FP8 | signed INT8, int32 accumulator | E4M3, FP32 at D=256, otherwise FP16 partials and FP32 running sum | 89, 120 |
 
 Both quantize Q and centered K with one FP32 scale per row. Algorithm 4
 also stores a mean and scale per V channel and packed V in groups of 32
@@ -168,7 +194,10 @@ These variants quantize Q directly in registers and omit its scratch
 buffers. At D=64 and 128, key lengths divisible by 32 and at least 1024
 use a split reduction in the packed K buffer before writing K.
 Other signed paths use 32-key tiles. D=80 pads to 96 for scores only.
-Algorithm 4 resets the FP16 accumulator after each 32-key partial. Its
+At D=256 the split reduction covers all lengths of at least 1024,
+including tails. Algorithm 4 at D=256 omits query scratch for key lengths
+divisible by 32 within the signed 32-bit range. At smaller widths
+algorithm 4 resets the FP16 accumulator after each 32-key partial. Its
 packed value layout and probability scale have changed since 0.4. Use finite inputs
 with representable FP32 intermediate values. Prewarm the plan and use
 the exact byte count from plan creation with a 256-byte-aligned CUDA

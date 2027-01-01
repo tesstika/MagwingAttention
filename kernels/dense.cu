@@ -192,15 +192,18 @@ constexpr bool wide_budget=false;
 #endif
 // One warp updates 16 rows. Four adjacent lanes share two softmax states.
 #ifdef MW_SMALL_D128
-template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, bool Full=false, int N = Signed ? 32 : D == 128 && !FP8 ? 16 : (D == 80 ? 64 : 32), bool Sparse=false>
-__global__ void __launch_bounds__(128, Signed && (!Full || !PackedV || D==64) && D<=128 && !wide_budget ? 3 : (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 || (D == 128 && !FP8) ? 4 : 3))
+template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, bool Full=false, int N = D==256 && !FP8 ? 16 : Signed ? 32 : D == 128 && !FP8 ? 16 : (D == 80 ? 64 : 32), bool Sparse=false>
+__global__ void __launch_bounds__(128, D==256 ? 2 : Signed && (!Full || !PackedV || D==64) && D<=128 && !wide_budget ? 3 : (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 || (D == 128 && !FP8) ? 4 : 3))
 #else
-template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, bool Full=false, int N = Signed ? 32 : D == 80 ? 64 : 32, bool Sparse=false>
-__global__ void __launch_bounds__(128, Signed && (!Full || !PackedV || D==64) && D<=128 && !wide_budget ? 3 : (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 ? 4 : 3))
+template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, bool Full=false, int N = D==256 && !FP8 ? 16 : Signed ? 32 : D == 80 ? 64 : 32, bool Sparse=false>
+__global__ void __launch_bounds__(128, D==256 ? 2 : Signed && (!Full || !PackedV || D==64) && D<=128 && !wide_budget ? 3 : (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 ? 4 : 3))
 #endif
 dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, const float *ks, mw_rotary_v1 rot,const float2 *vs) {
     constexpr int W=FP8 ? ((D+31)/32)*16 : D;
     constexpr int count=N*(W/8);
+    // With two stages, waiting for the current stage before issuing the
+    // next also joins readers of the previous stage before it is refilled.
+    constexpr bool single_barrier=PackedV && (Full || D==256);
     constexpr bool Inline=Full && (D==64 || PackedV);
     __shared__ __align__(128) uint4 stages[2][count+(PackedV ? N*(D/16) : N*(D/8))];
     const int lane = threadIdx.x % 32, r = lane/4, t = lane%4;
@@ -301,7 +304,7 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
             else if(row+8*a<g.nq) row_scale[a]*=qs[head*g.nq+row+8*a];
         ks += head*(Signed ? g.nk : (g.nk+15)/16);
     }
-    int first=0;
+    [[maybe_unused]] int first=0;
     int64_t tiles=(g.nk+N-1)/N;
     if constexpr(Sparse) {
         int id=(g.broadcast ? 0 : int(head))*g.qblocks+qb;
@@ -331,7 +334,7 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
         }
         // All reads of the previous stage precede this rendezvous. No warp
         // can start refilling it until the current stage has also arrived.
-        if constexpr(Full && PackedV) {
+        if constexpr(single_barrier) {
             asm volatile("cp.async.wait_group 0; bar.sync 1, 128;" ::: "memory");
         }
         if (tile+1 < tiles) {
@@ -345,7 +348,7 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
                 load_stage<PackedV,D,N,W>(stages[current^1], k, v, step[1], step[2], Full ? N : g.nk-start-N);
             }
         }
-        if constexpr(Full && PackedV) asm volatile("cp.async.commit_group;" ::: "memory");
+        if constexpr(single_barrier) asm volatile("cp.async.commit_group;" ::: "memory");
         else {
             asm volatile("cp.async.commit_group; cp.async.wait_group 1;" ::: "memory");
             __syncthreads();
@@ -395,7 +398,11 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
                         [[maybe_unused]] int column=8*j+2*t+b;
                         x=float(integers[j].x[2*a+b]);
                         if constexpr(Full) factor*=b ? scales[j].y : scales[j].x;
-                        else factor*=column<valid ? ks[start+column] : 0.f;
+                        else if constexpr(D==256) {
+                            // Invalid lanes are masked below. Clamp their scale
+                            // reads to a valid element of the last tile.
+                            factor*=ks[start+min(column,valid-1)];
+                        } else factor*=column<valid ? ks[start+column] : 0.f;
                     } else if constexpr(FP8) factor*=key_scale[j/2];
                     x = 8*j+2*t+b < valid ? x*factor : -CUDART_INF_F;
 #ifdef MW_DIAGNOSTICS
@@ -456,12 +463,26 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
                 #pragma unroll
                 for(int i=0;i<D/16;++i) {
                     Left b=matrix<16,false>(stages[current]+count+2*j*D,16*i,0);
-                    add_partial(numerator[2*i],weights,b.x[0],b.x[2]);
-                    add_partial(numerator[2*i+1],weights,b.x[1],b.x[3]);
+                    if constexpr(D==256) {
+                        // Keep the running sum out of the tensor-core accumulator.
+                        // A single 32-key FP32 partial avoids FP16 conversion while
+                        // preserving cancellation across equal opposite tiles.
+                        Quad lo={},hi={};
+                        product<E4>(lo,weights,b.x[0],b.x[2]);
+                        product<E4>(hi,weights,b.x[1],b.x[3]);
+                        #pragma unroll
+                        for(int z=0;z<4;++z) {
+                            numerator[2*i].x[z]+=lo.x[z];
+                            numerator[2*i+1].x[z]+=hi.x[z];
+                        }
+                    } else {
+                        add_partial(numerator[2*i],weights,b.x[0],b.x[2]);
+                        add_partial(numerator[2*i+1],weights,b.x[1],b.x[3]);
+                    }
                 }
             }
             // Tail variants issue next-stage copies before their wait.
-            if constexpr(!Full) asm volatile("bar.sync 1, 128;" ::: "memory");
+            if constexpr(!single_barrier) asm volatile("bar.sync 1, 128;" ::: "memory");
         } else {
             for (int j = 0; j < N/16; ++j) {
                 Left weights;
@@ -477,7 +498,7 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
                     product<T>(numerator[2*i+1],weights,b.x[2],b.x[3]);
                 }
             }
-            __syncthreads();
+            if constexpr(!single_barrier) __syncthreads();
         }
 #ifdef MW_DIAGNOSTICS
         for (auto &piece : numerator)
@@ -520,7 +541,7 @@ const void *select_kernel(int width, int dtype) {
 #define WIDTH(d) case d: return dtype == MW_FP16 ? reinterpret_cast<const void *>(dense<d,__half>) \
                                                 : reinterpret_cast<const void *>(dense<d,__nv_bfloat16>)
     switch (width) {
-        WIDTH(64); WIDTH(80); WIDTH(96); WIDTH(128); WIDTH(160);
+        WIDTH(64); WIDTH(80); WIDTH(96); WIDTH(128); WIDTH(160); WIDTH(256);
         default: return nullptr;
     }
 #undef WIDTH
@@ -529,7 +550,7 @@ const void *select_kernel(int width, int dtype) {
 
 const void *select_fp8(int width,int dtype) {
 #define PICK(d) case d: return dtype==MW_FP16 ? (const void*)dense<d,__half,true> : (const void*)dense<d,__nv_bfloat16,true>
-    switch(width) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); default: return nullptr; }
+    switch(width) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); PICK(256); default: return nullptr; }
 #undef PICK
 }
 
@@ -545,6 +566,11 @@ const void *select_rotary(int d,int type) {
 
 template<int D,class T>
 static const void *integer_kernel(bool packed,bool full) {
+    if constexpr(D==256) {
+        // Two buffers of 32 K/V rows take 32 KiB packed or 48 KiB with 16-bit V.
+        if(full) return packed ? (const void*)dense<D,T,true,false,true,true,true,32>
+                               : (const void*)dense<D,T,true,false,true,false,true,32>;
+    }
     if constexpr(D==64 || D==128) {
         if(full) return packed ? (const void*)dense<D,T,true,false,true,true,true,64>
                                : (const void*)dense<D,T,true,false,true,false,true,(D==128 ? 32 : 64)>;
@@ -554,6 +580,6 @@ static const void *integer_kernel(bool packed,bool full) {
 }
 const void *select_int8(int d,int type,bool packed,bool full) {
 #define PICK(x) case x: return type==MW_FP16 ? integer_kernel<x,__half>(packed,full) : integer_kernel<x,__nv_bfloat16>(packed,full)
-    switch(d) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); default: return nullptr; }
+    switch(d) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); PICK(256); default: return nullptr; }
 #undef PICK
 }

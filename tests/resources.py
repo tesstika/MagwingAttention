@@ -56,11 +56,11 @@ def main():
         dots = 2*((d+31)//32)*(n//16)
         assert hmma == (0 if pv8 else 2 if packed else 4)*(d//16)*(n//16), symbol
         assert block.count("IMMA.16832.S8.S8")== (dots if signed else 0), symbol
-        assert block.count("QMMA.16832.F32.E4M3.E4M3")== (dots if alg==2 else 0), symbol
-        assert block.count("QMMA.16832.F16.E4M3.E4M3")== (d//8*(n//32) if pv8 else 0), symbol
+        assert block.count("QMMA.16832.F32.E4M3.E4M3")== (dots if alg==2 or (d==256 and pv8) else 0), symbol
+        assert block.count("QMMA.16832.F16.E4M3.E4M3")== (d//8*(n//32) if pv8 and d!=256 else 0), symbol
         if pv8:
             mapping(16)
-            assert block.count("BAR.SYNC")== (1 if full else 2), symbol
+            assert block.count("BAR.SYNC")== (1 if full or d==256 else 2), symbol
             assert re.search(r"BAR\.SYNC[^;]+0x1, 0x80",block), symbol
         assert ("HMMA.16816.F32.BF16" in block) == (dtype == "BF16" and not pv8)
         if not pv8:
@@ -74,8 +74,8 @@ def main():
         print(d,dtype,alg,rotary,n,hmma,line)
         seen.add((d,dtype,alg,rotary,full))
     assert seen == {(d,t,f,r,u) for f,r in ((1,False),(1,True),(2,False),(3,False),(4,False))
-                    for d in ((64,128) if r else (64,80,96,128,160)) for t in ("FP16","BF16")
-                    for u in ((False,True) if d in (64,128) and f>=3 else (False,))}
+                    for d in ((64,128) if r else (64,80,96,128,160,256)) for t in ("FP16","BF16")
+                    for u in ((False,True) if d in (64,128,256) and f>=3 else (False,))}
 
 
 if __name__ == "__main__":

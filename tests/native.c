@@ -72,7 +72,7 @@ static int exercise(int d, int dtype, cudaStream_t stream) {
         CHECK(!mw_destroy_plan_v1(plan));
     }
     CHECK(mw_create_plan_v1(&x,&plan,&bytes) == MW_OK && plan && !bytes);
-    unsigned short *q, *v, *o, cpu[65*160];
+    unsigned short *q, *v, *o, cpu[65*256];
     size_t size = 65*d*sizeof(*q);
     CHECK(!cudaMalloc((void **)&q,size));
     CHECK(!cudaMalloc((void **)&o,size));
@@ -168,11 +168,11 @@ static int exercise(int d, int dtype, cudaStream_t stream) {
 }
 
 int main(void) {
-    const int widths[] = {64,80,96,128,160};
+    const int widths[] = {64,80,96,128,160,256};
     mw_stream_t s;
     CHECK(mw_abi_version() == 65536);
     CHECK(!cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
-    for (int i=0; i<5; ++i)
+    for (size_t i=0; i<sizeof(widths)/sizeof(widths[0]); ++i)
         for (int t=1; t<=2; ++t) CHECK(!exercise(widths[i],t,s));
     CHECK(!cudaStreamDestroy(s));
     puts("native dense, INT8 and E4M3 capability tests passed");
