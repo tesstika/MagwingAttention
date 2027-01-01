@@ -1,11 +1,68 @@
 # MagwingAttention 0.8.1
 
-An experimental dense attention DLL for Windows x64 and NVIDIA GPUs.
+MagwingAttention is an experimental, source-only library for non-causal
+attention during inference on Windows x64 and NVIDIA GPUs. Build the
+[CUDA core](#build) on its own or add the [PyTorch bridge](#optional-pytorch-bridge).
+The core accepts FP16 or BF16 tensors and has no Python or Torch dependency.
 Only SM 8.9 has been tested on hardware.
-It computes non-causal forward inference with FP16 or BF16 input and output,
-FP32 softmax statistics and FP32 accumulators. The core has no Torch or Python
-dependency. Use stock attention as the baseline. This release makes no speed
-or model-quality claim.
+
+The project aims to make attention experiments easy to compare. The C API
+exposes plan creation, scratch space and stream ownership. The Torch adapter
+reports which implementation it selected. The caller decides which results
+are acceptable for each workload. No speedup or model-quality guarantee is implied.
+
+## Choosing an attention path
+
+Start with the model's usual implementation. Keep the same inputs, scale,
+mask and precision when comparing a candidate. For ordinary dense attention,
+**exact** means every query attends to every key without extra Q/K or V
+quantization. Floating-point rounding and reduction order can still change
+the result, even between two exact implementations.
+
+| Goal | Start with | What to check |
+|---|---|---|
+| Preserve the existing model behavior | Stock PyTorch scaled dot product attention (SDPA) or the model's own backend | Keep the original masking, causal, dropout and grouped-query semantics. |
+| Evaluate exact dense attention | `MW_DENSE` (1), the native default | Compare with stock SDPA and a small high-precision reference. |
+| Compare another exact reduction order | `MW_DENSE_V2` (8) | Use ordinary forward calls. Both dense plans require zero scratch. |
+| Study quantization | E4M3 (2), INT8 variants (3–7) or fused RHT (9) | Opt in per experiment. The original 2–4 paths failed their unquantized numerical gates. Evaluate each newer variant separately. |
+| Apply a real block mask | [Block-sparse prototype](#additive-block-sparse-prototype) | Supply the model's actual mask. Dropping additional blocks changes the computation. |
+
+For example, after setting up the bridge, compare a supported unmasked
+inference call with dense v2. Use the same device, dtype and layout for
+`q`, `k` and `v`. The route tells you whether a native plan ran.
+
+```python
+import torch
+import magwing_attn as mw
+
+with torch.inference_mode():
+    q, k, v = torch.randn(3, 1, 8, 77, 64, device="cuda", dtype=torch.float16)
+    reference = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+    candidate, route = mw.sdpa(q, k, v, algorithm=8)
+    print(route, (candidate.float() - reference.float()).abs().max().item())
+torch.cuda.synchronize()
+mw.close()
+```
+
+A route beginning with `stock/` means the adapter fell back before launching
+the native kernel. Exclude such calls from native timing results. Never retry
+a failed launch in place. Follow the [bridge lifetime rules](#optional-pytorch-bridge)
+when closing the library. Check more than one shape, including unequal lengths
+and partial tiles. Measure end-to-end latency and compare downstream outputs
+before changing a model's default. A single tensor error cannot establish
+that a generated image will be unchanged.
+
+## Experimental version history
+
+| Source tag | What changed |
+|---|---|
+| v0.7.0 | Added [256-wide heads](#wide-heads) for algorithms 1–4 and a separate signed Hadamard rotation experiment. |
+| v0.7.1 | Added [signed Q/K packing](#experimental-signed-qk-packing) with matched rotations, fitted row scales or both. The CPU study tests the math independently of CUDA. |
+| v0.8.0 | Added dense v2, width 40 for plans 1 and 8, padded BLHD views and a two-launch fused randomized Hadamard transform (RHT) path. |
+| v0.8.1 | Added MSVC path remapping, a portable build helper and [release checks](#release-checks). |
+
+The [derivation log](DERIVATION_LOG.md) explains the arithmetic and its
+assumptions. All four tags are experimental source snapshots.
 
 ## New ordinary forward plans
 
@@ -14,8 +71,8 @@ or model-quality claim.
 | 8 | MW_DENSE_V2 | 40, 64, 80, 96, 128, 160, 256 | Zero |
 | 9 | MW_FUSED_RHT | 64, 128, 256 | Packed K and one FP32 scale per key row |
 
-Algorithm 8 uses FP32 QK, online statistics and PV accumulation. Its
-reduction order can change pixels. For FP16 cross attention with unequal
+Algorithm 8 uses FP16 or BF16 operands with FP32 accumulation for QK
+and PV and FP32 online softmax statistics. For FP16 cross attention with unequal
 lengths at width 128, it adds a second PV product with the residual
 after rounding the probabilities. Algorithm 1 also accepts width 40.
 Existing width selections for algorithms 1–7 retain their earlier math.
@@ -44,7 +101,7 @@ None changes the original algorithms or selects its own model policy.
 | 6 | MW_INT8_FIT | None | Least squares with fixed codes |
 | 7 | MW_INT8_RHT_FIT | Matched signed Sylvester blocks | Least squares with fixed codes |
 
-All three keep the M3 value path. Pass finite FP16 or BF16 tensors
+All three keep V in the input precision. Pass finite FP16 or BF16 tensors
 after positional encoding. Use the existing dense width, stride and
 alignment constraints. K is centered before transforming. Use inputs
 whose FP32 channel sums, butterflies, logits and intermediate products
@@ -222,7 +279,7 @@ Do not retry an errored launch in place. See [the C test](tests/native.c).
 | 5 | initialization failed |
 | 6 | launch failed |
 
-Four warps update 64 query rows. Each block stages 32 or 64 keys at a time
+Four warps update 64 query rows. Each block stages 16, 32 or 64 keys at a time
 in two alternating shared buffers. It never writes a score
 matrix to global memory. The base-two online recurrence uses one rounded
 probability fragment per value instruction and an FP32 running numerator.
@@ -509,9 +566,7 @@ sensitivity to sustained power differences. Keep these records separate
 from uninterrupted pairs. Inspect rejection
 reasons, retained order counts and paired intervals before using results.
 
-Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE).
-
-### Release checks
+## Release checks
 
 Build the optional Torch adapter with MSVC path remapping enabled. Check both the core
 and adapter before staging. The scanner reports file names, digests and offsets for
@@ -525,3 +580,7 @@ Review additional platform-specific prefixes for other build environments.
 The short guard suites check input immutability, output and workspace boundaries,
 repeatability and numerical limits on short and uneven shapes. They cannot detect
 every invalid read or race.
+
+## License
+
+Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE).
