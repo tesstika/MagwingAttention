@@ -407,3 +407,27 @@ each query row. Apply both transforms after positional encoding
 because the model's positional operators need not commute with R.
 The finite-precision rotation and quantizer each introduce errors,
 which are measured separately. No third-party implementation is used.
+
+# v0.7.1 fused score conditioning
+
+For width D, let B be the largest power of two dividing D. Apply the
+same block diagonal signed Sylvester transform to both post-position
+inputs. The mask is the first D signs of the independent seed-704
+experiment. Each lane transforms its four or eight adjacent channels,
+then XOR exchanges complete the B-point butterflies. Extra lanes and
+padded score channels are zero and occupy complete independent groups.
+The signed inputs and butterfly sums stay in FP32. Transforming centered
+keys is equivalent in real arithmetic to centering transformed keys.
+
+Let x denote one unnormalized transformed row and s=max(abs(x))/127.
+The integer vector z=round(x/s) does not depend on the omitted factor
+1/sqrt(B). Fold that factor into the stored dequantization scale for
+each operand, so the pair contributes the correct factor 1/B. Use a
+unit scale and zero codes for a zero row. With fixed codes the positive
+scalar minimizing squared reconstruction error is dot(x,z)/dot(z,z).
+Compute the ratio from bounded x/s and z, then multiply by s and apply
+normalization. A smaller row residual need not reduce logit error or
+preserve an image. The unrotated fit and the rotation without fitting
+are separate controls. No transform is applied to V or to padding in
+the original attention sequence. The new packers reuse the existing
+ordinary signed ABI, INT32 score kernel and 16-bit V path.

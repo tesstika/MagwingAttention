@@ -2,9 +2,13 @@
 #define MAGWING_OPS_H
 #include "magwing_e4m3.h"
 #define MW_STATUS_UNSUPPORTED MW_UNSUPPORTED
-/* Ordinary attention only. Both variants require plan-sized scratch. */
+/* Ordinary attention only. These algorithms require plan-sized scratch. */
 #define MW_INT8 INT32_C(3)
 #define MW_INT8_FP8 INT32_C(4)
+/* Experimental. Center K before matched Q/K packing. Keep V in input precision. */
+#define MW_INT8_RHT INT32_C(5)
+#define MW_INT8_FIT INT32_C(6)
+#define MW_INT8_RHT_FIT INT32_C(7)
 #define MW_FP32 INT32_C(3)
 #define MW_INTERLEAVED INT32_C(0)
 #define MW_SPLIT_HALF INT32_C(1)

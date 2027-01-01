@@ -46,7 +46,7 @@ static int exercise(int d, int dtype, cudaStream_t stream) {
     REJECT(abi_major,2,MW_BAD_ABI);
     REJECT(size_bytes,239,MW_BAD_ABI);
     REJECT(abi_minor,1,MW_BAD_ABI);
-    REJECT(algorithm,5,MW_UNSUPPORTED);
+    REJECT(algorithm,8,MW_UNSUPPORTED);
     REJECT(d,40,MW_UNSUPPORTED);
     REJECT(dtype,3,MW_UNSUPPORTED);
     REJECT(flags,1,MW_INVALID);
@@ -99,7 +99,7 @@ static int exercise(int d, int dtype, cudaStream_t stream) {
     int major,minor;
     CHECK(!cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,0));
     CHECK(!cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,0));
-    for(int alg=MW_INT8;alg<=MW_INT8_FP8;++alg) {
+    for(int alg=MW_INT8;alg<=MW_INT8_RHT_FIT;++alg) {
         if(alg==MW_INT8_FP8 && major*10+minor<89) {
             REJECT(algorithm,MW_INT8_FP8,MW_UNSUPPORTED);
             continue;

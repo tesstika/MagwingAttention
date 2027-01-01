@@ -16,8 +16,14 @@ def e4(x):
 def reference(q,k,v,alg):
     dt=q.dtype
     k,v=k.float(),v.float()
-    a,qa=integers(q.float())
-    b,kb=integers(k-k.mean(-2,True))
+    if alg in (5,6,7):
+        from precision071 import pack
+        a,qa=pack(q,alg)
+        b,kb=pack(k-k.mean(-2,True),alg)
+        a,b=a.float(),b.float()
+    else:
+        a,qa=integers(q.float())
+        b,kb=integers(k-k.mean(-2,True))
     score=(a @ b.transpose(-2,-1)) * ((qa*(q.shape[-1]**-.5)*1.4426950408889634)*kb.transpose(-2,-1))
     mean=v.mean(-2,True)
     if alg==4:
@@ -28,7 +34,7 @@ def reference(q,k,v,alg):
     peak=t.full_like(qa,-t.inf)
     mass=t.zeros_like(qa)
     num=t.zeros_like(a)
-    tile=64 if (q.size(-1)==64 or (q.size(-1)==128 and alg==4)) and k.size(2)%64==0 else 32
+    tile=64 if ((q.size(-1)==64 and alg in (3,4)) or (q.size(-1)==128 and alg==4)) and k.size(2)%64==0 else 32
     for x,y in zip(score.split(tile,-1),v.split(tile,-2)):
         new=t.maximum(peak,x.amax(-1,True))
         gain=t.exp2(peak-new)
@@ -63,7 +69,7 @@ def main():
                 rows=t.cat([idx,idx+37]) if n==64 else t.arange(n,device="cuda")
                 keys=k.index_select(2,rows)
                 values=v.index_select(2,rows)
-                for alg in (3,4):
+                for alg in (3,4,5,6,7):
                     z=mw.op(q,keys,values,d**-.5,alg)
                     target=reference(q,keys,values,alg)
                     err=(target.float()-z.float()).abs()

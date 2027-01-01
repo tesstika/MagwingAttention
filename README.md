@@ -1,4 +1,4 @@
-# MagwingAttention 0.7.0
+# MagwingAttention 0.7.1
 
 An experimental dense attention DLL for Windows x64 and NVIDIA GPUs.
 Only SM 8.9 has been tested on hardware.
@@ -7,9 +7,40 @@ FP32 softmax statistics and FP32 accumulators. The core has no Torch or Python
 dependency. Use stock attention as the baseline. This release makes no speed
 or model-quality claim.
 
+## Experimental signed Q/K packing
+
+The ordinary forward API also accepts three experimental algorithm IDs.
+None changes the original algorithms or selects its own model policy.
+
+| ID | Name | Q/K preconditioning | Row scale |
+|---|---|---|---|
+| 5 | MW_INT8_RHT | Matched signed Sylvester blocks | Peak / 127 |
+| 6 | MW_INT8_FIT | None | Least squares with fixed codes |
+| 7 | MW_INT8_RHT_FIT | Matched signed Sylvester blocks | Least squares with fixed codes |
+
+All three keep the M3 value path. Pass finite FP16 or BF16 tensors
+after positional encoding. Use the existing dense width, stride and
+alignment constraints. K is centered before transforming. Use inputs
+whose FP32 channel sums, butterflies, logits and intermediate products
+remain finite. Scale fitting is per row. Widths 80, 96 and 160 use
+independent blocks of 16, 32 and 32 channels respectively. All other
+supported widths use a single block. Neither prepacked KV nor the
+fused rotary entry point supports these algorithms. Masks, GQA,
+dropout and causal attention require the stock path. Older DLLs can
+reject these IDs during plan creation. Probe before launch.
+
+Run `python -B tests/precision071.py` for the CPU study. Compile
+`tests/hadamard_host.cpp` as standalone C++17 for a basis-vector check.
+The CUDA packing, recurrence and stream tests are in `quantize.py`,
+`int8_math.py` and `adapter.py` under tests. Run `python -B tests/phase071.py`
+for FP64 and Flash comparisons across all supported widths, both dtypes,
+tails and layouts. To test compatibility, leave the 0.7.1 bridge on
+`PYTHONPATH`, point `MW_DLL` at a 0.7.0 core in a separate process and run
+the same test with `--old-core`. Unsupported plans must route to stock SDPA.
+
 ## Wide heads
 
-D=256 supports algorithms 1–4 with FP16 or BF16 input and output on
+D=256 supports algorithms 1–7 with FP16 or BF16 input and output on
 SM 8.9. The original C ABI, Torch schemas and dense layouts are unchanged.
 Algorithm 1 uses 16 keys per tile. The quantized paths use 32. Algorithm
 4 uses an FP32 partial for every 32 E4M3 products and adds each

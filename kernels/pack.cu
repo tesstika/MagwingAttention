@@ -1,6 +1,7 @@
 #include "internal.h"
 #include <type_traits>
 #include "rotary.cuh"
+#include "hadamard.cuh"
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
@@ -58,9 +59,12 @@ __global__ void rotary_center(Geometry g,const T *k,float *mean,mw_rotary_v1 rot
 }
 
 // One lane group per row. Only E4M3 keys combine maxima across warps.
-template<int D,class T,int I,bool Rotary=false,bool Signed=false>
+template<int D,class T,int I,bool Rotary=false,bool Signed=false,int Mode=0>
 __global__ void pack(Geometry g,const T *src,const float *mean,unsigned char *out,
                      float *scales,mw_rotary_v1 rot) {
+    constexpr bool rotate=Mode==MW_INT8_RHT || Mode==MW_INT8_RHT_FIT;
+    constexpr bool fit=Mode==MW_INT8_FIT || Mode==MW_INT8_RHT_FIT;
+    static_assert(!Mode || (Signed && !Rotary));
     constexpr bool vectorized=Signed && (D==64 || D==128);
     constexpr int P=(D+31)/32*32, C=P>128 || vectorized ? 8 : 4;
     constexpr int group=vectorized ? D/C : 32;
@@ -89,9 +93,14 @@ __global__ void pack(Geometry g,const T *src,const float *mean,unsigned char *ou
             #pragma unroll
             for(int j=0;j<C;++j) {
                 if constexpr(I) val[j]-=mean[h*D+c+j];
-                top=fmaxf(top,fabsf(val[j]));
+                if constexpr(!rotate) top=fmaxf(top,fabsf(val[j]));
             }
         }
+    }
+    if constexpr(rotate) {
+        mw_rht::transform<D,group>(val,lane);
+        #pragma unroll
+        for(int j=0;j<C;++j) top=fmaxf(top,fabsf(val[j]));
     }
     #pragma unroll
     for(int i=group/2;i;i/=2) top=fmaxf(top,__shfl_xor_sync(0xffffffff,top,i,group));
@@ -102,9 +111,33 @@ __global__ void pack(Geometry g,const T *src,const float *mean,unsigned char *ou
         top=largest(peaks[lane%16]);
     }
     float scale=top==0 ? 1.f : fmaxf(top/(Signed ? 127.f : 448.f),0x1p-149f);
+    // Scale invariance allows the normalization to be folded into
+    // dequantization. Keep the integer codes unchanged when fitting.
+    [[maybe_unused]] int code[C]={};
+    if constexpr(fit) {
+        float dot=0.f,norm=0.f;
+        #pragma unroll
+        for(int j=0;j<C;++j) {
+            float x=val[j]/scale;
+            code[j]=max(-127,min(127,__float2int_rn(x)));
+            float q=float(code[j]);
+            dot=fmaf(x,q,dot);
+            norm=fmaf(q,q,norm);
+        }
+        #pragma unroll
+        for(int i=group/2;i;i/=2) {
+            dot+=__shfl_xor_sync(0xffffffff,dot,i,group);
+            norm+=__shfl_xor_sync(0xffffffff,norm,i,group);
+        }
+        if(norm>0.f) scale*=dot/norm;
+    }
+    float output_scale=scale;
+    if constexpr(rotate) {
+        if(top!=0.f) output_scale=fmaxf(scale*mw_rht::normalization<D>(),0x1p-149f);
+    }
     if constexpr(I && !Signed) {
         if(!threadIdx.x) scales[h*gridDim.x+blockIdx.x]=scale;
-    } else if(!lane && y<rows) scales[h*rows+y]=scale;
+    } else if(!lane && y<rows) scales[h*rows+y]=output_scale;
     [[maybe_unused]] unsigned active=__ballot_sync(0xffffffff,y<rows && c<P);
     if(y<rows && c<P) {
         using Word=std::conditional_t<C==8,uint2,unsigned>;
@@ -113,7 +146,7 @@ __global__ void pack(Geometry g,const T *src,const float *mean,unsigned char *ou
             #pragma unroll
             for(int j=0;j<C;++j)
                 reinterpret_cast<signed char *>(&result)[j]=
-                    static_cast<signed char>(max(-127,min(127,__float2int_rn(val[j]/scale))));
+                    static_cast<signed char>(fit ? code[j] : max(-127,min(127,__float2int_rn(val[j]/scale))));
         } else
         for(int j=0;j<C/2;++j)
             reinterpret_cast<unsigned short *>(&result)[j]=encode(val[2*j]/scale,val[2*j+1]/scale);
@@ -342,13 +375,22 @@ ValuePack select_value(int type) {
     return {(const void*)joint_stats<__nv_bfloat16>,(const void*)value_bytes<__nv_bfloat16>};
 }
 
-template<int D,class T>
+template<int D,class T,int Mode=0>
 static PackSet signed_set() {
-    return {(const void*)center<D,T,16>,(const void*)pack<D,T,0,false,true>,
-            (const void*)pack<D,T,1,false,true>};
+    return {(const void*)center<D,T,16>,(const void*)pack<D,T,0,false,true,Mode>,
+            (const void*)pack<D,T,1,false,true,Mode>};
 }
-PackSet select_signed(int d,int type) {
-#define PICK(x) case x: return type==MW_FP16 ? signed_set<x,__half>() : signed_set<x,__nv_bfloat16>()
+template<int D,class T>
+static PackSet signed_variant(int algorithm) {
+    switch(algorithm) {
+        case MW_INT8_RHT: return signed_set<D,T,MW_INT8_RHT>();
+        case MW_INT8_FIT: return signed_set<D,T,MW_INT8_FIT>();
+        case MW_INT8_RHT_FIT: return signed_set<D,T,MW_INT8_RHT_FIT>();
+        default: return signed_set<D,T>();
+    }
+}
+PackSet select_signed(int d,int type,int algorithm) {
+#define PICK(x) case x: return type==MW_FP16 ? signed_variant<x,__half>(algorithm) : signed_variant<x,__nv_bfloat16>(algorithm)
     switch(d) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); PICK(256); default: return {}; }
 #undef PICK
 }

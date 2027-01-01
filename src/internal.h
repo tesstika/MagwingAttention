@@ -25,7 +25,7 @@ PackSet select_rotary_pack(int width,int dtype);
 
 struct ValuePack { const void *stats,*encode; };
 ValuePack select_value(int type);
-PackSet select_signed(int width,int type);
+PackSet select_signed(int width,int type,int algorithm);
 const void *select_int8(int width,int type,bool fp8_value,bool full);
 
 

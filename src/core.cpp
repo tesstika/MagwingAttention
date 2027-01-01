@@ -40,7 +40,7 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
     for (auto v : x->reserved) if (v) return MW_INVALID;
     if (x->device < 0 || !std::isfinite(x->scale) || x->b <= 0 || x->h <= 0 ||
         x->lq <= 0 || x->lkv <= 0 || x->d <= 0) return MW_INVALID;
-    if ((x->algorithm < MW_DENSE || x->algorithm > MW_INT8_FP8) || (x->dtype != MW_FP16 && x->dtype != MW_BF16))
+    if ((x->algorithm < MW_DENSE || x->algorithm > MW_INT8_RHT_FIT) || (x->dtype != MW_FP16 && x->dtype != MW_BF16))
         return MW_UNSUPPORTED;
     if (x->d > 160 && x->d != 256) return MW_UNSUPPORTED;
     mw_plan p{};
@@ -81,11 +81,14 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
         p.pack=select_pack(int(x->d),x->dtype);
         if(integer) {
             bool full=x->lkv<=INT32_MAX && x->lkv%(p.d==256 ? 32 : 64)==0;
+            // D64 full tiles quantize Q inside the score kernel. Use the
+            // packed-query path whenever Q needs a transform or fitted scale.
+            if(p.d==64 && x->algorithm>=MW_INT8_RHT) full=false;
             p.inline_q=(p.d==64 || ((p.d==128 || p.d==256) && x->algorithm==MW_INT8_FP8)) && full;
             p.function=select_int8(p.d,x->dtype,x->algorithm==MW_INT8_FP8,full);
             if(x->lkv>=1024 && (p.d==256 || x->lkv%32==0))
                 p.parallel=select_parallel(p.d,x->dtype,x->algorithm==MW_INT8_FP8);
-            p.pack=select_signed(p.d,x->dtype);
+            p.pack=select_signed(p.d,x->dtype,x->algorithm);
             p.rotary=nullptr;
             p.rotary_pack={};
         }

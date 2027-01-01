@@ -36,6 +36,13 @@ def check(d,dt,alg,m=129):
         if packed is None:
             continue
         scales=read(b*h*((x.size(2)+block-1)//block),t.float32).view(b,h,-1)
+        if alg in (5,6,7):
+            from precision071 import pack
+            val,expected=pack(x,alg)
+            t.testing.assert_close(scales,expected.squeeze(-1),rtol=1e-6,atol=0)
+            assert t.equal(val.view(t.uint8),packed[...,:d])
+            assert not packed[...,d:].any()
+            continue
         sat=0
         for i,z in enumerate(x.split(block,2)):
             peak=z.abs().amax((2,3))
@@ -79,4 +86,13 @@ for width in (64,128,256):
     for dtype in mw.types:
         for algorithm in (3,4):
             for keys in ((1024,1056,1071) if width==256 else (1024,1056)):
+                check(width,dtype,algorithm,keys)
+
+
+# Fused preconditioning, including 80-wide padding, a 64-wide full tile
+# where M3 normally inlines Q, and partial tiles after split reduction.
+for width in mw.widths:
+    for dtype in mw.types:
+        for algorithm in (5,6,7):
+            for keys in (77,128,1071 if width==256 else 1024):
                 check(width,dtype,algorithm,keys)
