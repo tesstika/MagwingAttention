@@ -12,6 +12,7 @@ struct Geometry {
     bool broadcast = false;
 };
 const void *select_kernel(int width, int dtype);
+const void *select_v2(int width,int dtype,bool cross=false);
 const void *select_sparse(int width, int dtype);
 
 struct PackSet { const void *mean, *query, *key; };
@@ -26,6 +27,8 @@ PackSet select_rotary_pack(int width,int dtype);
 struct ValuePack { const void *stats,*encode; };
 ValuePack select_value(int type);
 PackSet select_signed(int width,int type,int algorithm);
+const void *select_fast(int d,int type,bool full);
+const void *select_fused_key(int d,int type);
 const void *select_int8(int width,int type,bool fp8_value,bool full);
 
 

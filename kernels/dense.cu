@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "rotary.cuh"
+#include "hadamard.cuh"
 #include <cuda_fp16.h>
 #include <type_traits>
 #include <math_constants.h>
@@ -119,7 +120,8 @@ __device__ __forceinline__ void stage(uint4 *dst, const U *k, const U *v,
     for (int i = threadIdx.x; i < count; i += 128) {
         int y = i/(D/8), col = i%(D/8);
         U ptr = U(__cvta_generic_to_shared(dst+place<D>(y,col)));
-        int bytes = y < remaining ? 16 : 0;
+        // Pad the final eight channels of D40 in shared memory only.
+        int bytes = y < remaining && (D!=48 || col<5) ? 16 : 0;
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
                      :: "r"(ptr), "l"(k+y*ks+4*col), "r"(bytes) : "memory");
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
@@ -192,19 +194,19 @@ constexpr bool wide_budget=false;
 #endif
 // One warp updates 16 rows. Four adjacent lanes share two softmax states.
 #ifdef MW_SMALL_D128
-template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, bool Full=false, int N = D==256 && !FP8 ? 16 : Signed ? 32 : D == 128 && !FP8 ? 16 : (D == 80 ? 64 : 32), bool Sparse=false>
-__global__ void __launch_bounds__(128, D==256 ? 2 : Signed && (!Full || !PackedV || D==64) && D<=128 && !wide_budget ? 3 : (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 || (D == 128 && !FP8) ? 4 : 3))
+template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, bool Full=false, int N = D==256 && !FP8 ? 16 : Signed ? 32 : D == 128 && !FP8 ? 16 : (D == 80 ? 64 : 32), bool Sparse=false, bool Exact=false,bool Fused=false,bool Correct=false>
+__global__ void __launch_bounds__(128, Correct || D==256 || (Exact && D==64) ? 2 : Signed && (!Full || !PackedV || D==64) && D<=128 && !wide_budget ? 3 : (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 || (D == 128 && !FP8) ? 4 : 3))
 #else
-template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, bool Full=false, int N = D==256 && !FP8 ? 16 : Signed ? 32 : D == 80 ? 64 : 32, bool Sparse=false>
-__global__ void __launch_bounds__(128, D==256 ? 2 : Signed && (!Full || !PackedV || D==64) && D<=128 && !wide_budget ? 3 : (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 ? 4 : 3))
+template<int D, class T, bool FP8=false, bool Rotary=false, bool Signed=false, bool PackedV=false, bool Full=false, int N = D==256 && !FP8 ? 16 : Signed ? 32 : D == 80 ? 64 : 32, bool Sparse=false, bool Exact=false,bool Fused=false,bool Correct=false>
+__global__ void __launch_bounds__(128, Correct || D==256 || (Exact && D==64) ? 2 : Signed && (!Full || !PackedV || D==64) && D<=128 && !wide_budget ? 3 : (Signed || Rotary || (wide_budget && D==128)) ? 2 : (D == 160 || D == 80) ? 2 : (D == 64 ? 4 : 3))
 #endif
 dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, const float *ks, mw_rotary_v1 rot,const float2 *vs) {
     constexpr int W=FP8 ? ((D+31)/32)*16 : D;
     constexpr int count=N*(W/8);
     // With two stages, waiting for the current stage before issuing the
     // next also joins readers of the previous stage before it is refilled.
-    constexpr bool single_barrier=PackedV && (Full || D==256);
-    constexpr bool Inline=Full && (D==64 || PackedV);
+    constexpr bool single_barrier=((Fused || Exact) && (D==256 || D==48)) || (PackedV && (Full || D==256));
+    constexpr bool Inline=Fused || (Full && (D==64 || PackedV));
     __shared__ __align__(128) uint4 stages[2][count+(PackedV ? N*(D/16) : N*(D/8))];
     const int lane = threadIdx.x % 32, r = lane/4, t = lane%4;
     int qb=blockIdx.x, hi=blockIdx.y, bi=blockIdx.z;
@@ -245,7 +247,35 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
     }
     Left query[W/16];
     [[maybe_unused]] float qscale[2];
-    if constexpr(Inline) {
+    if constexpr(Fused) {
+        // Reuse the two idle K/V stages for Q before the first async copy.
+        static_assert(sizeof(stages)>=64*D+64*sizeof(float));
+        constexpr int lanes=D/8;
+        auto packed=reinterpret_cast<uint2*>(stages);
+        auto local_scale=reinterpret_cast<float*>(packed+64*lanes);
+        int lane8=threadIdx.x%lanes;
+        #pragma unroll 1
+        for(int i=threadIdx.x/lanes;i<64;i+=128/lanes) {
+            int64_t y=64LL*qb+i;
+            uint4 data{};
+            if(y<g.nq) data=*reinterpret_cast<const uint4*>(q+origin[0]+y*step[0]+4*lane8);
+            float a[8],scale;
+            #pragma unroll
+            for(int j=0;j<8;++j) a[j]=float(reinterpret_cast<T*>(&data)[j]);
+            packed[i*lanes+lane8]=mw_rht::quantize<D>(a,lane8,scale);
+            if(!lane8) local_scale[i]=scale;
+        }
+        __syncthreads();
+        #pragma unroll
+        for(int a=0;a<2;++a) {
+            int y=row%64+8*a;
+            qscale[a]=local_scale[y];
+            #pragma unroll
+            for(int j=0;j<D/16;++j)
+                query[j/2].x[a+2*(j%2)]=reinterpret_cast<U*>(packed)[y*(D/4)+4*j+t];
+        }
+        __syncthreads();
+    } else if constexpr(Inline) {
         #pragma unroll
         for(int a=0;a<2;++a) {
             int64_t y=row+8*a;
@@ -283,7 +313,7 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
                     U *buffer=reinterpret_cast<U *>(stages);
                     int ix=place<D>(int(y%64),2*i+a/2);
                     query[i].x[a]=y<g.nq ? buffer[4*ix+t] : 0;
-                } else query[i].x[a] = y < g.nq ? q[origin[0]+y*step[0]+8*i+4*(a/2)+t] : 0;
+                } else query[i].x[a] = y < g.nq && (D!=48 || 2*i+a/2<5) ? q[origin[0]+y*step[0]+8*i+4*(a/2)+t] : 0;
             }
         }
     }
@@ -408,11 +438,11 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
 #ifdef MW_DIAGNOSTICS
                     if (8*j+2*t+b < valid && !isfinite(x)) asm volatile("trap;");
 #endif
-                    if (Signed && b) other=fmaxf(other,x);
+                    if ((Signed || (Exact && D!=128)) && b) other=fmaxf(other,x);
                     else top=fmaxf(top,x);
                 }
             }
-            if constexpr(Signed) top=fmaxf(top,other);
+            if constexpr(Signed || Exact) top=fmaxf(top,other);
             top = reduce4(top,true);
             bool commit=true;
 #if MW_LAZY_TAU >= 0
@@ -435,17 +465,19 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
                 for (int b = 0; b < 2; ++b) {
                     float &x = scores[j].x[2*a+b];
                     x = power2(x-top);
-                    if(Signed && b) second+=x;
+                    if((Signed || Exact) && b) second+=x;
                     else total+=x;
                 }
             }
-            if constexpr(Signed) partial_mass[a]=fmaf(partial_mass[a],gain,total+second);
+            if constexpr(Signed || Exact) partial_mass[a]=fmaf(partial_mass[a],gain,total+second);
             else mass[a] = fmaf(mass[a],gain,reduce4(total,false));
 #ifdef MW_DIAGNOSTICS
-            if constexpr(Signed) mass[a]=reduce4(partial_mass[a],false);
+            if constexpr(Signed || Exact) mass[a]=reduce4(partial_mass[a],false);
             if (!isfinite(top) || !isfinite(mass[a]) || mass[a] < 1.f) asm volatile("trap;");
 #endif
-            if(commit) {
+            bool rescale=commit;
+            if constexpr(D==256 && (Exact || Fused)) rescale=__any_sync(0xffffffff,gain!=1.f);
+            if(rescale) {
                 #pragma unroll
                 for (int j = 0; j < D/8; ++j) {
                     numerator[j].x[2*a] *= gain;
@@ -486,16 +518,24 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
         } else {
             for (int j = 0; j < N/16; ++j) {
                 Left weights;
+                [[maybe_unused]] Left residual;
                 #pragma unroll
                 for (int a = 0; a < 4; ++a) {
                     const float *p = &scores[2*j+a/2].x[2*(a%2)];
                     weights.x[a] = pair(T(p[0]),T(p[1]));
+                    // Preserve small probabilities in high-contrast FP16 cross attention.
+                    if constexpr(Correct)
+                        residual.x[a]=pair(T(p[0]-float(T(p[0]))),T(p[1]-float(T(p[1]))));
                 }
                 #pragma unroll
                 for (int i = 0; i < D/16; ++i) {
                     Left b = matrix<D,true>(stages[current]+count,16*j,2*i);
                     product<T>(numerator[2*i],weights,b.x[0],b.x[1]);
                     product<T>(numerator[2*i+1],weights,b.x[2],b.x[3]);
+                    if constexpr(Correct) {
+                        product<T>(numerator[2*i],residual,b.x[0],b.x[1]);
+                        product<T>(numerator[2*i+1],residual,b.x[2],b.x[3]);
+                    }
                 }
             }
             if constexpr(!single_barrier) __syncthreads();
@@ -508,7 +548,7 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
     }
     #pragma unroll
     for (int a = 0; a < 2; ++a) {
-        if constexpr(Signed) mass[a]=reduce4(partial_mass[a],false);
+        if constexpr(Signed || Exact) mass[a]=reduce4(partial_mass[a],false);
         int64_t y = row+8*a;
         if (y < g.nq) {
             float inv = mass[a]>0 ? 1.f/mass[a] : 0.f;
@@ -524,7 +564,7 @@ dense(Geometry g, const U *q, const U *k, const U *v, U *o, const float *qs, con
                     x=fmaf(x,l.y/probability_scale,l.x);
                     z=fmaf(z,h.y/probability_scale,h.x);
                 }
-                o[origin[3]+y*step[3]+4*i+t]=pair(T(x),T(z));
+                if(D!=48 || i<5) o[origin[3]+y*step[3]+4*i+t]=pair(T(x),T(z));
             }
         }
     }
@@ -541,12 +581,31 @@ const void *select_kernel(int width, int dtype) {
 #define WIDTH(d) case d: return dtype == MW_FP16 ? reinterpret_cast<const void *>(dense<d,__half>) \
                                                 : reinterpret_cast<const void *>(dense<d,__nv_bfloat16>)
     switch (width) {
+        case 40: return select_v2(40,dtype);
         WIDTH(64); WIDTH(80); WIDTH(96); WIDTH(128); WIDTH(160); WIDTH(256);
         default: return nullptr;
     }
 #undef WIDTH
 }
 
+
+template<int D,class T>
+static const void *exact_kernel() {
+    constexpr int n=D<=80 ? 64 : D==256 ? 16 : 32;
+    return (const void*)dense<D,T,false,false,false,false,false,n,false,true>;
+}
+
+const void *select_v2(int width,int dtype,bool cross) {
+    if(cross && width==128 && dtype==MW_FP16)
+        return (const void*)dense<128,__half,false,false,false,false,false,32,false,true,false,true>;
+#define PICK(d) case d: return dtype==MW_FP16 ? exact_kernel<d,__half>() : exact_kernel<d,__nv_bfloat16>()
+    switch(width) {
+        case 40: return dtype==MW_FP16 ? exact_kernel<48,__half>() : exact_kernel<48,__nv_bfloat16>();
+        PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); PICK(256);
+        default: return nullptr;
+    }
+#undef PICK
+}
 
 const void *select_fp8(int width,int dtype) {
 #define PICK(d) case d: return dtype==MW_FP16 ? (const void*)dense<d,__half,true> : (const void*)dense<d,__nv_bfloat16,true>
@@ -578,6 +637,19 @@ static const void *integer_kernel(bool packed,bool full) {
     return packed ? (const void*)dense<D,T,true,false,true,true>
                   : (const void*)dense<D,T,true,false,true,false>;
 }
+template<int D,class T>
+static const void *fast_kernel(bool full) {
+    constexpr int n=32;
+    if(full) return (const void*)dense<D,T,true,false,true,false,true,n,false,false,true>;
+    return (const void*)dense<D,T,true,false,true,false,false,n,false,false,true>;
+}
+
+const void *select_fast(int d,int type,bool full) {
+#define PICK(x) case x: return type==MW_FP16 ? fast_kernel<x,__half>(full) : fast_kernel<x,__nv_bfloat16>(full)
+    switch(d) { PICK(64); PICK(128); PICK(256); default: return nullptr; }
+#undef PICK
+}
+
 const void *select_int8(int d,int type,bool packed,bool full) {
 #define PICK(x) case x: return type==MW_FP16 ? integer_kernel<x,__half>(packed,full) : integer_kernel<x,__nv_bfloat16>(packed,full)
     switch(d) { PICK(64); PICK(80); PICK(96); PICK(128); PICK(160); PICK(256); default: return nullptr; }

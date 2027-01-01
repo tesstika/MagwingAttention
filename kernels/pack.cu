@@ -351,6 +351,44 @@ __global__ void canonical(Geometry g,const uint4 *k,const uint4 *v,uint4 *pk,uin
 }
 }
 
+// Every CTA uses the same evenly spaced landmarks. A common translation
+// cancels in row softmax before rounding. Never center each tile differently.
+template<int D,class T>
+__global__ void fused_key(Geometry g,const T *k,const float *,uint2 *dst,float *scales,mw_rotary_v1) {
+    constexpr int lanes=D/8;
+    int lane=threadIdx.x%lanes, row=threadIdx.x/lanes;
+    int64_t head=int64_t(blockIdx.z)*gridDim.y+blockIdx.y;
+    k+=blockIdx.z*g.step[1][0]+blockIdx.y*g.step[1][1]+lane*8;
+    int64_t y=16LL*blockIdx.x+row;
+    uint4 sample=*reinterpret_cast<const uint4*>(k+((2*row+1)*g.nk/32)*g.step[1][2]);
+    __shared__ float mean[16][D];
+    #pragma unroll
+    for(int j=0;j<8;++j) mean[row][lane*8+j]=float(reinterpret_cast<T*>(&sample)[j]);
+    __syncthreads();
+    uint4 data{};
+    if(y<g.nk) data=*reinterpret_cast<const uint4*>(k+y*g.step[1][2]);
+    float v[8];
+    #pragma unroll
+    for(int j=0;j<8;++j) {
+        float sum=0.f;
+        #pragma unroll
+        for(int i=0;i<16;++i) sum+=mean[i][lane*8+j];
+        v[j]=float(reinterpret_cast<T*>(&data)[j])-sum*.0625f;
+    }
+    float scale;
+    uint2 packed=mw_rht::quantize<D>(v,lane,scale);
+    if(y<g.nk) {
+        dst[(head*g.nk+y)*lanes+lane]=packed;
+        if(!lane) scales[head*g.nk+y]=scale;
+    }
+}
+
+const void *select_fused_key(int d,int type) {
+#define PICK(x) case x: return type==MW_FP16 ? (const void*)fused_key<x,__half> : (const void*)fused_key<x,__nv_bfloat16>
+    switch(d) { PICK(64); PICK(128); PICK(256); default: return nullptr; }
+#undef PICK
+}
+
 const void *select_copy() { return (const void*)canonical; }
 template<int D,class T,bool R=false>
 static PackSet kernels() {

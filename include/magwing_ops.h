@@ -9,6 +9,10 @@
 #define MW_INT8_RHT INT32_C(5)
 #define MW_INT8_FIT INT32_C(6)
 #define MW_INT8_RHT_FIT INT32_C(7)
+/* Ordinary forward only. Dense v2 needs no scratch. Fused RHT uses
+   16 common key samples for centering and keeps V in input precision. */
+#define MW_DENSE_V2 INT32_C(8)
+#define MW_FUSED_RHT INT32_C(9)
 #define MW_FP32 INT32_C(3)
 #define MW_INTERLEAVED INT32_C(0)
 #define MW_SPLIT_HALF INT32_C(1)

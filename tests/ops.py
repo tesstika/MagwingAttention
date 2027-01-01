@@ -43,6 +43,15 @@ def unfused(x,c,s,g,eps,mode):
 
 def numerical(log):
     failed = static = rotary = 0
+    for alg in (1,2):
+        q,k,v=inputs(128,t.float16,65,77,True,b=2)
+        def padded(x):
+            projection=t.empty(2,77,18,128,dtype=x.dtype,device=x.device)
+            return projection[:,:,-2:].transpose(1,2).copy_(x)
+        cache=mw.StaticKV(padded(k),padded(v),alg)
+        assert t.equal(cache.data,mw.StaticKV(k,v,alg).data)
+        assert t.equal(cache(q),mw.op(q,k,v,128**-.5,alg))
+
     for d,dt,tr,alg in itertools.product(mw.widths,mw.types,(False,True),(1,2)):
         for n,m in [(65,129),(77,77),(4095,4095)]:
             q,k,v = inputs(d,dt,n,m,tr)

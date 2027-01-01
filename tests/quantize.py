@@ -26,9 +26,13 @@ def check(d,dt,alg,m=129):
         dst=work[offset:offset+length].view(dtype)
         offset+=(length+255)//256*256
         return dst
-    mean=read(b*h*d,t.float32).view(b,h,1,d)
-    t.testing.assert_close(mean,k.float().mean(2,keepdim=True),rtol=0,atol=5e-6)
-    inline=(m%64==0 and (alg==4 or alg==3 and d==64) and d in (64,128)
+    if alg==9:
+        positions=[(2*i+1)*m//32 for i in range(16)]
+        mean=sum(k[:,:,i:i+1].float() for i in positions)/16
+    else:
+        mean=read(b*h*d,t.float32).view(b,h,1,d)
+        t.testing.assert_close(mean,k.float().mean(2,keepdim=True),rtol=0,atol=5e-6)
+    inline=(alg==9 or m%64==0 and (alg==4 or alg==3 and d==64) and d in (64,128)
             or m%32==0 and alg==4 and d==256)
     a=None if inline else read(b*h*n*width,t.uint8).view(b,h,n,width)
     c=read(b*h*m*width,t.uint8).view(b,h,m,width)
@@ -36,9 +40,11 @@ def check(d,dt,alg,m=129):
         if packed is None:
             continue
         scales=read(b*h*((x.size(2)+block-1)//block),t.float32).view(b,h,-1)
-        if alg in (5,6,7):
+        if alg in (5,6,7,9):
             from precision071 import pack
-            val,expected=pack(x,alg)
+            val,expected=pack(x,5 if alg==9 else alg)
+            if alg==9:
+                expected=t.where(x.abs().amax(-1,keepdim=True)==0,d**-.5,expected)
             t.testing.assert_close(scales,expected.squeeze(-1),rtol=1e-6,atol=0)
             assert t.equal(val.view(t.uint8),packed[...,:d])
             assert not packed[...,d:].any()
@@ -96,3 +102,8 @@ for width in mw.widths:
         for algorithm in (5,6,7):
             for keys in (77,128,1071 if width==256 else 1024):
                 check(width,dtype,algorithm,keys)
+
+for width in (64,128,256):
+    for dtype in mw.types:
+        for keys in (1,31,32,63,64,129,1071):
+            check(width,dtype,9,keys)

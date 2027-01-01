@@ -46,8 +46,8 @@ static int exercise(int d, int dtype, cudaStream_t stream) {
     REJECT(abi_major,2,MW_BAD_ABI);
     REJECT(size_bytes,239,MW_BAD_ABI);
     REJECT(abi_minor,1,MW_BAD_ABI);
-    REJECT(algorithm,8,MW_UNSUPPORTED);
-    REJECT(d,40,MW_UNSUPPORTED);
+    REJECT(algorithm,99,MW_UNSUPPORTED);
+    REJECT(d,48,MW_UNSUPPORTED);
     REJECT(dtype,3,MW_UNSUPPORTED);
     REJECT(flags,1,MW_INVALID);
     REJECT(reserved0,1,MW_INVALID);

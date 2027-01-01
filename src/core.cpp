@@ -40,22 +40,28 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
     for (auto v : x->reserved) if (v) return MW_INVALID;
     if (x->device < 0 || !std::isfinite(x->scale) || x->b <= 0 || x->h <= 0 ||
         x->lq <= 0 || x->lkv <= 0 || x->d <= 0) return MW_INVALID;
-    if ((x->algorithm < MW_DENSE || x->algorithm > MW_INT8_RHT_FIT) || (x->dtype != MW_FP16 && x->dtype != MW_BF16))
+    if ((x->algorithm < MW_DENSE || x->algorithm > MW_FUSED_RHT) || (x->dtype != MW_FP16 && x->dtype != MW_BF16))
         return MW_UNSUPPORTED;
     if (x->d > 160 && x->d != 256) return MW_UNSUPPORTED;
     mw_plan p{};
-    p.function = select_kernel(int(x->d), x->dtype);
+    bool exact=x->algorithm==MW_DENSE_V2;
+    if(x->d==40 && !exact && x->algorithm!=MW_DENSE) return MW_UNSUPPORTED;
+    p.function = exact ? select_v2(int(x->d),x->dtype,x->lq!=x->lkv) : select_kernel(int(x->d), x->dtype);
     if (!p.function) return MW_UNSUPPORTED;
     if (x->h > 65535 || x->b > 65535 || x->lq > 64LL * INT32_MAX) return MW_INVALID;
     for (int i = 0; i < 4; ++i) {
         const auto n = i == 0 || i == 3 ? x->lq : x->lkv;
         const auto s = x->stride[i];
         if (n > INT64_MAX / 2 / x->b / x->h / x->d) return MW_INVALID;
-        if (s[3] != 1 || s[0] != n*x->h*x->d ||
-            !((s[1] == n*x->d && s[2] == x->d) ||
-              (s[1] == x->d && s[2] == x->h*x->d))) return MW_INVALID;
+        // Padded BLHD projections can be views into a fused projection.
+        // Count only through the last logical element of the last batch.
+        int64_t row=x->h*x->d;
+        bool bhld=s[1]==n*x->d && s[2]==x->d && s[0]==n*row;
+        bool blhd=s[1]==x->d && s[2]>=row && s[2]%8==0 &&
+                  s[2]<=INT64_MAX/n && s[0]==n*s[2];
+        if(s[3]!=1 || !(bhld || blhd) || s[2]>INT32_MAX/64 || s[0]>INT64_MAX/2/x->b) return MW_INVALID;
         for (int j = 0; j < 3; ++j) p.geometry.step[i][j] = s[j];
-        p.span[i] = 2*x->b*s[0];
+        p.span[i]=2*(x->b*s[0]-(blhd ? s[2]-row : 0));
     }
     p.geometry.nq = x->lq;
     p.geometry.nk = x->lkv;
@@ -67,19 +73,30 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
     p.copy_grid=p.grid;
     uint64_t blocks=(x->lkv*(x->d/8)+255)/256;
     p.copy_grid.x=unsigned(blocks>65535 ? 65535 : blocks);
-    p.pv=align(p.span[1]);
+    // Static KV storage is always compact, including when inputs are views.
+    const uint64_t compact_bytes=align(2*x->b*x->h*x->lkv*x->d);
+    p.pv=compact_bytes;
     p.rotary=select_rotary(p.d,x->dtype);
     p.algorithm=x->algorithm;
-    bool integer=x->algorithm>=MW_INT8;
+    bool fused=p.algorithm==MW_FUSED_RHT;
+    bool integer=x->algorithm>=MW_INT8 && !exact;
+    if(fused && p.d!=64 && p.d!=128 && p.d!=256) return MW_UNSUPPORTED;
     p.group=integer && (p.d==64 || p.d==128) ? p.d/8 : 32;
-    if (x->algorithm != MW_DENSE) {
+    if(exact) p.rotary=nullptr;
+    if (x->algorithm != MW_DENSE && !exact) {
         if (x->lkv > int64_t(INT32_MAX)*16 || x->lq > int64_t(INT32_MAX)*8) return MW_INVALID;
         p.rotary_pack=select_rotary_pack(p.d,x->dtype);
         p.query_grid=p.grid;
         p.query_grid.x=unsigned((x->lq+7)/8);
         p.function=select_fp8(int(x->d),x->dtype);
         p.pack=select_pack(int(x->d),x->dtype);
-        if(integer) {
+        if(fused) {
+            p.inline_q=true;
+            p.function=select_fast(p.d,x->dtype,x->lkv%32==0 && x->lkv<=INT32_MAX);
+            p.pack={nullptr,nullptr,select_fused_key(p.d,x->dtype)};
+            p.rotary=nullptr;
+            p.rotary_pack={};
+        } else if(integer) {
             bool full=x->lkv<=INT32_MAX && x->lkv%(p.d==256 ? 32 : 64)==0;
             // D64 full tiles quantize Q inside the score kernel. Use the
             // packed-query path whenever Q needs a transform or fitted scale.
@@ -97,12 +114,12 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
         p.key_grid.x=unsigned((x->lkv+15)/16);
         uint64_t heads=x->b*x->h, width=(x->d+31)/32*32;
         // Each dense input span is <= INT64_MAX and packing uses <= 60% of it.
-        p.q=align(heads*x->d*4);
+        p.q=fused ? 0 : align(heads*x->d*4);
         p.k=p.q+(p.inline_q ? 0 : align(heads*x->lq*width));
         p.qs=p.k+align(heads*x->lkv*width);
         p.ks=p.qs+(p.inline_q ? 0 : align(heads*x->lq*4));
         p.scratch=p.ks+align(heads*(integer ? x->lkv : p.key_grid.x)*4);
-        if(x->algorithm==MW_INT8_FP8) {
+        if(p.algorithm==MW_INT8_FP8) {
             p.values=select_value(x->dtype);
             p.value_grid=p.grid;
             p.value_grid.x=unsigned((x->lkv+31)/32);
@@ -121,7 +138,7 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
     }
     // Two separately aligned, valid signed spans can sum to exactly 2^64.
     // Preserve ordinary attention support even when packing is impossible.
-    const uint64_t value_bytes=align(p.span[2]);
+    const uint64_t value_bytes=compact_bytes;
     p.kv.storage_bytes=p.pv>UINT64_MAX-value_bytes ? UINT64_MAX : p.pv+value_bytes;
     int major, minor;
     if (cudaGetDevice(&p.device) != cudaSuccess) return MW_INIT;
@@ -131,7 +148,7 @@ mw_status __cdecl mw_create_plan_v1(const mw_desc_v1 *x, mw_plan **out, uint64_t
     const int sm=major*10+minor, targets[]={MW_TARGETS};
     bool native=false;
     for(int arch:targets) native|=arch==sm;
-    if(!native || ((p.algorithm==MW_E4M3 || p.algorithm==MW_INT8_FP8) && sm<89)) return MW_UNSUPPORTED;
+    if(!native || ((p.algorithm==MW_E4M3 || p.algorithm==MW_INT8_FP8 || fused) && sm<89)) return MW_UNSUPPORTED;
     cudaFuncAttributes attr{};
     const void *functions[]={p.function,p.copy,p.pack.mean,p.pack.query,p.pack.key,
         p.parallel.reduce,p.parallel.finish,p.parallel.values,
@@ -202,6 +219,7 @@ mw_status run(const mw_plan *p,const void *q,const void *k,const void *v,void *o
         v=base+p->pv;
         if(p->scratch) ks=base+p->pks;
         for(int i=1;i<=2;++i) {
+            g.step[i][0]=g.nk*p->d*p->grid.y;
             g.step[i][1]=g.nk*p->d;
             g.step[i][2]=p->d;
         }
@@ -239,7 +257,7 @@ mw_status run(const mw_plan *p,const void *q,const void *k,const void *v,void *o
                 void *stats[]={&g,&k,&v,&work,&vs};
                 grid.x*=2;
                 if(cudaLaunchKernel(p->values.stats,grid,dim3(512),stats,0,stream)) return MW_LAUNCH;
-            } else if(cudaLaunchKernel(pack.mean,grid,dim3(p->algorithm>=MW_INT8 ? 512 : 256),mean,0,stream)) return MW_LAUNCH;
+            } else if(pack.mean && cudaLaunchKernel(pack.mean,grid,dim3(p->algorithm>=MW_INT8 ? 512 : 256),mean,0,stream)) return MW_LAUNCH;
             if(cudaLaunchKernel(pack.key,p->key_grid,dim3(16*p->group),key,0,stream)) return MW_LAUNCH;
             k=pk;
             if(p->algorithm==MW_INT8_FP8) {

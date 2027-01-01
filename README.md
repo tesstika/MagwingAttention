@@ -1,4 +1,4 @@
-# MagwingAttention 0.7.1
+# MagwingAttention 0.8.0
 
 An experimental dense attention DLL for Windows x64 and NVIDIA GPUs.
 Only SM 8.9 has been tested on hardware.
@@ -6,6 +6,32 @@ It computes non-causal forward inference with FP16 or BF16 input and output,
 FP32 softmax statistics and FP32 accumulators. The core has no Torch or Python
 dependency. Use stock attention as the baseline. This release makes no speed
 or model-quality claim.
+
+## New ordinary forward plans
+
+| ID | Name | Width | Workspace |
+|---|---|---|---|
+| 8 | MW_DENSE_V2 | 40, 64, 80, 96, 128, 160, 256 | Zero |
+| 9 | MW_FUSED_RHT | 64, 128, 256 | Packed K and one FP32 scale per key row |
+
+Algorithm 8 uses FP32 QK, online statistics and PV accumulation. Its
+reduction order can change pixels. For FP16 cross attention with unequal
+lengths at width 128, it adds a second PV product with the residual
+after rounding the probabilities. Algorithm 1 also accepts width 40.
+Existing width selections for algorithms 1–7 retain their earlier math.
+
+Algorithm 9 fuses the signed transform and INT8 packing of Q into the
+score kernel. The other launch centers and transforms K and packs its
+codes and scales. Every key tile uses the same 16 sampled rows as a
+common center. This differs from the full mean in algorithm 5. V stays
+in input precision. Use the same finite intermediate constraints as
+algorithm 5. This path requires SM 8.9 or newer among the compiled targets.
+Both new plans are ordinary forward only. Probe the plan on older ABI
+v1 libraries and fall back before enqueue. Never retry a failed launch.
+
+Run `python -B tests/phase08.py` with the adapter environment below.
+In a fresh process, set `MW_DLL` to a v0.7.1 core and pass
+`--old-core` to check fallback.
 
 ## Experimental signed Q/K packing
 
@@ -40,8 +66,8 @@ the same test with `--old-core`. Unsupported plans must route to stock SDPA.
 
 ## Wide heads
 
-D=256 supports algorithms 1–7 with FP16 or BF16 input and output on
-SM 8.9. The original C ABI, Torch schemas and dense layouts are unchanged.
+D=256 supports algorithms 1–9 with FP16 or BF16 input and output on
+SM 8.9. The original C ABI and Torch schemas remain compatible.
 Algorithm 1 uses 16 keys per tile. The quantized paths use 32. Algorithm
 4 uses an FP32 partial for every 32 E4M3 products and adds each
 partial to a separate FP32 running sum at this width. D=256 supports neither fused rotary nor block-sparse
@@ -147,7 +173,7 @@ cmake --build build-multi -v
 
 The runtime requires a matching native target. SM 8.0, 8.6 and 12.0
 are compile-only and unverified on hardware. Plans on Ampere reject
-algorithms 2 and 4 with MW_UNSUPPORTED before any kernel launch.
+algorithms 2, 4 and 9 with MW_UNSUPPORTED before any kernel launch.
 The tested CUDA 13.5.79 link produced only KERNEL32.dll direct imports.
 CUDA still requires a compatible runtime and driver on the host. Inspect
 each new build and its loaded modules before distribution. No toolkit,
@@ -164,17 +190,20 @@ for the same understood prefix. Flags, minor version and reserved fields
 must be zero.
 
 All strides are in elements. Q and O have logical shape [B,H,Lq,D], K and
-V have [B,H,Lkv,D]. B,H,Lq,Lkv are positive. D is 64, 80, 96, 128, 160 or 256.
+V have [B,H,Lkv,D]. B,H,Lq,Lkv are positive. D is 64, 80, 96, 128, 160 or 256, plus 40 for algorithms 1 and 8.
 For each tensor independently use strides (HLD,LD,D,1) for BHLD or
-(HLD,D,HD,1) for transposed BLHD. B and H each fit 65535. The query grid
+(LS,D,S,1) for transposed BLHD. S is at least HD and divisible by 8.
+A sequence stride must be at most floor(INT32_MAX/64). The checked span
+includes internal holes through the final element. Static KV storage
+is compact regardless of input padding. B and H each fit 65535. The query grid
 and signed byte spans must fit their respective limits. Use 16-byte aligned
 CUDA addresses with valid storage for the entire tensor. Output must
 be disjoint from all inputs. Callers guarantee storage, dtype, current
 device and context, stream validity and lifetime. The library checks
 metadata on creation and pointer alignment and overlap on run.
 
-Create plans before capture. Algorithm 1 has zero scratch and requires NULL
-and 0 for workspace and bytes. Algorithms 2–4 require caller-owned scratch
+Create plans before capture. Algorithms 1 and 8 have zero scratch and require NULL
+and 0 for workspace and bytes. Algorithms 2–7 and 9 require caller-owned scratch
 as described below. Use one immutable plan from multiple streams
 with distinct outputs. The run call enqueues work on the borrowed
 stream. It never waits for completion. Check asynchronous errors at your
@@ -313,6 +342,7 @@ $env:PYTHONPATH = (Resolve-Path adapters\torch).Path + ";" + (Resolve-Path build
 python -B tests\adapter.py
 python -B tests\compile.py
 python -B tests\grid.py grid.jsonl
+python -B tests\grid.py dense-v2.jsonl --dense-v2
 python -B tests\summary.py grid.jsonl
 ```
 

@@ -12,25 +12,27 @@ t.backends.cudnn.allow_tf32 = False
 t.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
 t.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
 t.backends.cuda.matmul.allow_fp16_accumulation = False
-algorithm = (4 if "--int8-fp8" in sys.argv else 3 if "--int8" in sys.argv
+algorithm = (8 if "--dense-v2" in sys.argv else 4 if "--int8-fp8" in sys.argv else 3 if "--int8" in sys.argv
              else 2 if "--fp8" in sys.argv else 1)
+quantized = algorithm not in (1, 8)
 seeds = (42, 1337, 2026)
 lengths = [(n,n) for n in (1,63,64,65,77,127,154,255,256,1024,4095,4096,4097)]
 lengths += list(it.product((256,1024,4096),(1,77,154,231))) + [(65,129)]
-if algorithm>=2:
+if quantized:
     lengths += [(512,512),(8192,8192)]
 modes = "normal correlated repeated zeros offset channel ties peaked smallscale".split()
 
 
 def cases():
-    for d, dtype, layout in it.product(mw.widths, mw.types, ("BHLD","BLHD")):
+    widths = (40, *mw.widths) if algorithm == 8 else mw.widths
+    for d, dtype, layout in it.product(widths, mw.types, ("BHLD","BLHD")):
         for (n,m), mode in it.product(lengths, modes):
             yield 1,1,n,m,d,dtype,layout,mode
         for b,h in it.product((1,2),(1,8,10,20,24)):
             yield b,h,65,129,d,dtype,layout,"normal"
         for h,n,m in [(10,4096,4096),(10,4096,77),(20,1024,1024),(20,1024,77)]:
             yield 2,h,n,m,d,dtype,layout,"normal"
-        if algorithm==1:
+        if not quantized:
             yield 1,1,8192,8192,d,dtype,layout,"normal"
 
 
@@ -92,7 +94,7 @@ def fixture(b,h,n,m,d,dt,layout,mode,seed):
     p, scratch = mw.P(), mw.U()
     assert mw.dll.mw_create_plan_v1(C.byref(desc), C.byref(p), C.byref(scratch)) == 0
     length = scratch.value
-    assert (length>0)==(algorithm>=2) and length%256==0
+    assert (length>0)==quantized and length%256==0
     workspace=t.full((length+512,),179,dtype=t.uint8,device="cuda")
     ptr=workspace.data_ptr()+256 if length else None
     assert not length or ptr%256==0
@@ -125,7 +127,7 @@ def fixture(b,h,n,m,d,dt,layout,mode,seed):
                t.isfinite(rows).all(), t.isfinite(control).all()]
     checks += [(workspace[:256]==179).all(), (workspace[-256:]==179).all()]
     limits = (.005,.002,.99999) if dt == t.float16 else (.04,.01,.9999)
-    if algorithm>=2:
+    if quantized:
         limits = (.15,.05,.9985)
     bad = ((heads[:,0] > limits[0]) | (heads[:,1] > limits[1]) |
            (heads[:,2] < limits[2]) | (heads[:,3] != 0))

@@ -44,7 +44,7 @@ def validate():
                     print(json.dumps(dict(d=d,n=n,m=m,dtype=str(dtype),alg=alg,ref=e,
                                           flash=error(x,base),flash_ref=error(base,ref))),flush=True)
                     assert e['relative'] < {1:.012,2:.12,3:.035,4:.11}[alg],e
-    for d in (40,192,224,264):
+    for d in (48,192,224,264):
         x = torch.randn(1,2,64,d,device='cuda',dtype=torch.float16)
         assert mw.select(x,x,x)[1]=='stock/width'
     for kw in [dict(attn_mask=torch.ones(64,64,device='cuda',dtype=torch.bool)),

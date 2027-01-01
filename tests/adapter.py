@@ -87,11 +87,15 @@ def main():
                     if d in (64,128,256) and alg in (3,4):
                         streams(dt,d,alg,128)
                         streams(dt,d,alg,1024)
+        streams(t.float16,40,8,77)
+        streams(t.bfloat16,128,9,65)
+        streams(t.float16,64,9,128)
+        streams(t.bfloat16,256,9,128)
         for alg in (5,6,7):
             streams(t.float16,80,alg,77)
             streams(t.bfloat16,128,alg,1024)
             streams(t.bfloat16,256,alg,1071)
-        for a,kws,why in [(inputs(40),{},"width"), (args,{"algorithm":8},"algorithm"),
+        for a,kws,why in [(inputs(48),{},"width"), (args,{"algorithm":99},"algorithm"),
                           (args,dict(attn_mask=t.ones(65,77,device="cuda",dtype=t.bool)),"mask"),
                           (args,dict(is_causal=True),"causal"),
                           (tuple(z[...,::2] for z in inputs(128)),{},"stride")]:
@@ -108,7 +112,7 @@ def main():
         for n in (65,127,65):
             a = inputs(n=n)
             assert t.equal(fn(*a),compiled(*a))
-        a = inputs(40)
+        a = inputs(48)
         fb,_ = mw.select(*a)
         assert t.equal(fb(*a),t.compile(fb,backend="eager",fullgraph=True)(*a))
         print("Dynamo eager fullgraph, changed shapes and stock passed")

@@ -431,3 +431,33 @@ preserve an image. The unrotated fit and the rotation without fitting
 are separate controls. No transform is applied to V or to padding in
 the original attention sequence. The new packers reuse the existing
 ordinary signed ABI, INT32 score kernel and 16-bit V path.
+
+## 0.8 · SM89 ordinary forward
+
+A projection may occupy only H times D channels of a larger row S.
+An aligned view spans (B times L minus one) times S plus H times D
+elements. The offset check must cover the holes, while the persistent KV
+format always contains compact rows. Width 40 uses three 16-channel MMA
+steps. Zero-fill the last eight channels during asynchronous staging,
+load no padded query elements, and suppress the last output pair group.
+
+For dense v2, four lanes can accumulate their own softmax denominators
+until normalization because their row maximum and rescaling factor agree.
+For wide tiles skip numerator rescaling when the whole warp has unit gain.
+At width 128 in unequal-length FP16 attention, let p0 be the rounded
+probability and p1 the rounded difference p minus p0. The sum of the
+two products p0 V and p1 V retains more probability precision. Both
+accumulate directly in FP32. An FP16 local sum failed the error test.
+
+For fused RHT choose key rows floor((2i+1)L/32) for i in [0,16).
+Their average c is shared mathematically across all tiles, including
+short sequences where rows repeat. Each CTA recomputes c from these
+samples, trading extra cache reads for eliminating global statistics
+and synchronization. Subtracting c shifts each unrounded logit in row
+q by the same scalar q dot c times the attention scale. Softmax removes
+that translation. Quantization still depends on c, so the approximation
+must be evaluated after rounding. Apply the same signed Sylvester transform
+and peak rule as algorithm 5. Reuse shared storage for query codes until
+each warp owns its register fragments. Two block barriers isolate this
+transfer from the first asynchronous K/V copy. The only global temporary
+is packed K plus one FP32 scale per key, with independent 256-byte alignment.

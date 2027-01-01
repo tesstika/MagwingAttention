@@ -75,5 +75,24 @@ MW_LOCAL void transform(float (&v)[C],int lane) {
     }
 }
 #endif
+#ifdef __CUDACC__
+template<int D>
+MW_LOCAL uint2 quantize(float (&v)[8],int lane,float &scale) {
+    constexpr int width=D/8;
+    transform<D,D/8>(v,lane);
+    float peak=0.f;
+    #pragma unroll
+    for(float x:v) peak=fmaxf(peak,fabsf(x));
+    #pragma unroll
+    for(int s=width/2;s;s/=2) peak=fmaxf(peak,__shfl_xor_sync(0xffffffff,peak,s,width));
+    float unit=peak==0 ? 1.f : fmaxf(peak/127.f,0x1p-149f);
+    scale=fmaxf(unit*normalization<D>(),0x1p-149f);
+    uint2 packed;
+    #pragma unroll
+    for(int j=0;j<8;++j)
+        reinterpret_cast<signed char*>(&packed)[j]=static_cast<signed char>(max(-127,min(127,__float2int_rn(v[j]/unit))));
+    return packed;
+}
+#endif
 #undef MW_LOCAL
 }

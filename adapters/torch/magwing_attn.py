@@ -88,7 +88,7 @@ def close():
 
 
 def metadata(q, k, v, scale, algorithm):
-    if algorithm not in (1,2,3,4,5,6,7):
+    if algorithm not in (1,2,3,4,5,6,7,8,9):
         return "algorithm"
     if not math.isfinite(scale) or abs(scale) > 3.40282346e38:
         return "scale"
@@ -98,7 +98,9 @@ def metadata(q, k, v, scale, algorithm):
         return "dtype"
     if not q.is_cuda or q.device != k.device or q.device != v.device:
         return "device"
-    if q.size(3) not in widths:
+    if q.size(3) not in widths and not (algorithm in (1,8) and q.size(3)==40):
+        return "width"
+    if algorithm == 9 and q.size(3) not in (64,128,256):
         return "width"
     if q.shape[:2] != k.shape[:2] or q.size(3) != k.size(3) or k.shape != v.shape:
         return "shape"
@@ -106,7 +108,9 @@ def metadata(q, k, v, scale, algorithm):
         b, h, n, d = t.shape
         if min(b, h, n) < 1 or max(b, h) > 65535:
             return "extent"
-        if t.stride() not in ((h*n*d, n*d, d, 1), (h*n*d, d, h*d, 1)):
+        batch,head,row,channel = t.stride()
+        if row>2147483647//64 or t.stride() != (h*n*d,n*d,d,1) and not (
+                head==d and row>=h*d and row%8==0 and batch==n*row and channel==1):
             return "stride"
     return None
 
@@ -115,7 +119,8 @@ def storage(q, k, v):
     for t in (q, k, v):
         if t.is_neg() or t.is_conj():
             return "view"
-        if (t.storage_offset()+t.numel())*t.element_size() > t.untyped_storage().nbytes():
+        span = 1+sum((n-1)*s for n,s in zip(t.shape,t.stride()))
+        if (t.storage_offset()+span)*t.element_size() > t.untyped_storage().nbytes():
             raise ValueError("short storage")
         if t.data_ptr() % 16:
             return "alignment"
@@ -151,7 +156,7 @@ def select(q, k, v, attn_mask=None, dropout_p=0., is_causal=False, *,
                          scale=scale, enable_gqa=enable_gqa)
         return fallback, "stock/" + reason
     kind = {1:"dense",2:"e4m3",3:"int8",4:"int8_fp8",
-            5:"int8_rht",6:"int8_fit",7:"int8_rht_fit"}[algorithm]
+            5:"int8_rht",6:"int8_fit",7:"int8_rht_fit",8:"dense_v2",9:"fused_rht"}[algorithm]
     sm = "".join(map(str, torch.cuda.get_device_capability(q.device)))
     label = f"sm{sm}/{kind}/{q.dtype}/d{q.size(3)}"
     return (lambda a, b, c: op(a, b, c, factor, algorithm)), label

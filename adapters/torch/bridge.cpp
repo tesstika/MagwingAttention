@@ -105,7 +105,7 @@ mw_stream_t current(int device) {
 }
 
 mw_desc_v1 descriptor(const Tensor &q,const Tensor &k,const Tensor &v,double scale,int64_t algorithm) {
-    check((algorithm>=MW_DENSE && algorithm<=MW_INT8_RHT_FIT) && q.is_cuda() && q.dim()==4,"expected dense CUDA attention");
+    check((algorithm>=MW_DENSE && algorithm<=MW_FUSED_RHT) && q.is_cuda() && q.dim()==4,"expected dense CUDA attention");
     auto dtype = q.scalar_type();
     check(dtype==ScalarType::Half || dtype==ScalarType::BFloat16,"unsupported dtype");
     auto shape = q.sizes();
@@ -131,9 +131,16 @@ mw_desc_v1 descriptor(const Tensor &q,const Tensor &k,const Tensor &v,double sca
               sizes[3]==x.d,"shape mismatch");
         int64_t bytes = 0;
         STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_get_storage_size(a->get(),&bytes));
-        check(bytes/2-a->storage_offset() >= a->numel(),"short input storage");
         auto strides = a->strides();
-        for (int j=0; j<4; ++j) x.stride[i][j] = strides[j];
+        int64_t available=bytes/2-a->storage_offset();
+        check(available>0,"empty input storage");
+        for (int j=0; j<4; ++j) {
+            // A view into fused projection storage may have large row gaps.
+            auto stride=strides[j];
+            check(sizes[j]>0 && stride>0 && sizes[j]-1<=(available-1)/stride,"short input storage");
+            available-=(sizes[j]-1)*stride;
+            x.stride[i][j]=stride;
+        }
         ++i;
     }
     x.stride[3][0] = q.numel()/x.b;
@@ -362,5 +369,10 @@ STABLE_TORCH_LIBRARY_IMPL(magwing_attn,CUDA,m) {
 }
 
 PyMODINIT_FUNC PyInit__magwing_attn_torch() {
-    return PyModule_Create(&module);
+    auto result=PyModule_Create(&module);
+    if(result && PyModule_AddIntConstant(result,"max_algorithm",MW_FUSED_RHT)<0) {
+        Py_DECREF(result);
+        return nullptr;
+    }
+    return result;
 }
