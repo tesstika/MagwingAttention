@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """SM89 dense v2 and fused INT8 regression probes. See README for the DLL setup."""
 import json
 import sys

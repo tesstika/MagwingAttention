@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Numerics, graph and stream contracts for the additive operators."""
 import itertools
 import json

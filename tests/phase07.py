@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Run with MW_DLL and PYTHONPATH as in README. JSON lines go to stdout."""
 import json
 import statistics

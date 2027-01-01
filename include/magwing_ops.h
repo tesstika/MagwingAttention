@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #ifndef MAGWING_OPS_H
 #define MAGWING_OPS_H
 #include "magwing_e4m3.h"

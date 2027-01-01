@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "internal.h"
 #include "magwing_e4m3.h"
 #include <cmath>

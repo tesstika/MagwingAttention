@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Seeded numerical rejection tests. Emit one JSON record per fixture."""
 import ctypes as C
 import itertools as it
@@ -12,7 +13,7 @@ t.backends.cudnn.allow_tf32 = False
 t.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
 t.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
 t.backends.cuda.matmul.allow_fp16_accumulation = False
-algorithm = (8 if "--dense-v2" in sys.argv else 4 if "--int8-fp8" in sys.argv else 3 if "--int8" in sys.argv
+algorithm = (9 if "--fused-rht" in sys.argv else 8 if "--dense-v2" in sys.argv else 4 if "--int8-fp8" in sys.argv else 3 if "--int8" in sys.argv
              else 2 if "--fp8" in sys.argv else 1)
 quantized = algorithm not in (1, 8)
 seeds = (42, 1337, 2026)
@@ -24,8 +25,13 @@ modes = "normal correlated repeated zeros offset channel ties peaked smallscale"
 
 
 def cases():
-    widths = (40, *mw.widths) if algorithm == 8 else mw.widths
-    for d, dtype, layout in it.product(widths, mw.types, ("BHLD","BLHD")):
+    widths = (40, *mw.widths) if algorithm == 8 else (64,128,256) if algorithm == 9 else mw.widths
+    layouts = ("BHLD","BLHD","padded") if "--guards" in sys.argv else ("BHLD","BLHD")
+    for d, dtype, layout in it.product(widths, mw.types, layouts):
+        if "--guards" in sys.argv:
+            for n,m in ((1,1),(65,129),(129,97),(256,257)):
+                yield 2,3,n,m,d,dtype,layout,"normal"
+            continue
         for (n,m), mode in it.product(lengths, modes):
             yield 1,1,n,m,d,dtype,layout,mode
         for b,h in it.product((1,2),(1,8,10,20,24)):
@@ -58,13 +64,20 @@ def stats(y, ref):
 
 def fixture(b,h,n,m,d,dt,layout,mode,seed):
     gen = t.Generator(device="cuda").manual_seed(seed)
-    def buffer(rows):
+    def buffer(rows, index):
+        if layout == "padded":
+            pitch = h*d + (8,24,80,56)[index]
+            # Every tensor ends at the final logical column plus the guard.
+            # Keep output padding distinct from all three projection pitches.
+            span = (b*rows-1)*pitch+h*d
+            raw = t.full((32+span,), -13., device="cuda", dtype=dt)
+            return raw, raw[16:-16].as_strided((b,h,rows,d), (rows*pitch,d,pitch,1))
         raw = t.full((32+b*h*rows*d,), -13., device="cuda", dtype=dt)
         body = raw[16:-16]
         view = (body.view(b,h,rows,d) if layout == "BHLD" else
                 body.view(b,rows,h,d).transpose(1,2))
         return raw, view
-    backing, data = zip(*(buffer(z) for z in (n,m,m,n)))
+    backing, data = zip(*(buffer(z,i) for i,z in enumerate((n,m,m,n))))
     q,k,v,o = data
     for x in (q,k,v):
         x.normal_(generator=gen)
@@ -125,6 +138,10 @@ def fixture(b,h,n,m,d,dt,layout,mode,seed):
                (first.view(t.int16) == o.view(t.int16)).all(),
                (functional.view(t.int16) == o.view(t.int16)).all(), t.isfinite(heads).all(),
                t.isfinite(rows).all(), t.isfinite(control).all()]
+    if layout == "padded":
+        pitch = o.stride(2)
+        gaps = backing[3][16:16+(b*n-1)*pitch].view(-1,pitch)[:,h*d:]
+        checks.append((gaps==-13).all())
     checks += [(workspace[:256]==179).all(), (workspace[-256:]==179).all()]
     limits = (.005,.002,.99999) if dt == t.float16 else (.04,.01,.9999)
     if quantized:

@@ -1,4 +1,4 @@
-# MagwingAttention 0.8.0
+# MagwingAttention 0.8.1
 
 An experimental dense attention DLL for Windows x64 and NVIDIA GPUs.
 Only SM 8.9 has been tested on hardware.
@@ -144,6 +144,7 @@ Lazy rescaling is not enabled in the release build by default.
 
 `tests/phase06.py` contains masked FP32 reference checks, graph tests, torture
 patterns and interleaved timing. It accepts a mode and `--output` JSONL path.
+The optional `tests/build06.ps1` helper resolves Ninja and Python from PATH.
 Use the CMake commands below to build each configuration in a separate directory.
 
 ## Build
@@ -509,3 +510,18 @@ from uninterrupted pairs. Inspect rejection
 reasons, retained order counts and paired intervals before using results.
 
 Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE).
+
+### Release checks
+
+Build the optional Torch adapter with MSVC path remapping enabled. Check both the core
+and adapter before staging. The scanner reports file names, digests and offsets for
+drive-qualified directory paths and common home directories in ASCII and UTF-16LE.
+Review additional platform-specific prefixes for other build environments.
+
+    python tests/paths.py --tracked build/magwing_attn.dll build/_magwing_attn_torch.pyd
+    python tests/grid.py dense-guards.jsonl --guards --dense-v2
+    python tests/grid.py rht-guards.jsonl --guards --fused-rht
+
+The short guard suites check input immutability, output and workspace boundaries,
+repeatability and numerical limits on short and uneven shapes. They cannot detect
+every invalid read or race.

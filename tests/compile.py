@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Probe graph lowering without treating a missing native backend as a pass."""
 import importlib.util
 import torch as t

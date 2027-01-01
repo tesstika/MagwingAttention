@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #ifdef __cplusplus
 #include <cuda_runtime_api.h>
 #include "magwing_attn.h"

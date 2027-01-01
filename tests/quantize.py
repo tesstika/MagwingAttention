@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Check scratch contents independently of attention gate metrics."""
 import ctypes as C
 import torch as t

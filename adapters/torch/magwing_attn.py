@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Stable native operator and diagnostic C bindings. Set MW_DLL to a trusted absolute DLL path."""
 import ctypes as C
 import math

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "internal.h"
 #include <type_traits>
 #include "rotary.cuh"
